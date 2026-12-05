@@ -685,44 +685,137 @@ def _fetch_alpaca_snapshot(exchange_config: Dict[str, Any], errors: List[str]) -
     return [], positions, orders
 
 
+def _finite(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return number if math.isfinite(number) else float(default)
+
+
+def _position_market_data(rows: List[Dict[str, Any]]) -> Dict[Tuple[str, str], Dict[str, float]]:
+    """Aggregate live price/value/PnL per (symbol, side) from broker rows."""
+    out: Dict[Tuple[str, str], Dict[str, float]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        symbol = normalize_strategy_symbol(row.get("symbol"))
+        if not symbol:
+            continue
+        qty = _finite(row.get("quantity", row.get("qty")))
+        if qty == 0:
+            continue
+        side = str(row.get("side") or ("short" if qty < 0 else "long")).lower()
+        if side not in {"long", "short"}:
+            continue
+        slot = out.setdefault(
+            (symbol, side),
+            {"size": 0.0, "price_weighted": 0.0, "market_value": 0.0,
+             "unrealized_pnl": 0.0, "currency": "", "market": ""},
+        )
+        size = abs(qty)
+        slot["size"] += size
+        slot["price_weighted"] += _finite(
+            row.get("current_price") or row.get("market_price") or row.get("marketPrice")
+        ) * size
+        slot["market_value"] += _finite(row.get("market_value") or row.get("marketValue"))
+        slot["unrealized_pnl"] += _finite(row.get("unrealized_pnl") or row.get("unrealizedPNL"))
+        if not slot["currency"]:
+            slot["currency"] = str(row.get("currency") or row.get("ccy") or "").strip().upper()
+        if not slot["market"]:
+            slot["market"] = str(row.get("market") or "").strip()
+    return out
+
+
 def _fetch_equity_broker_snapshot(exchange_config, errors):
     from app.services.live_trading.broker_snapshot import broker_position_maps
     positions, orders = [], []
+    account = None
+    client = None
+    is_ibkr = str(exchange_config.get("exchange_id") or "").strip().lower() == "ibkr"
     try:
-        client = create_client(exchange_config, market_type="spot")
-        if getattr(client, "is_futures", False):
-            raise ValueError("Futures require the dedicated account endpoint")
-    except Exception:
-        errors.append("brokerAccounts.snapshotConnectionFailed")
-        return [], positions, orders
-    try:
-        sizes, prices, instruments = broker_position_maps(client.get_positions(raise_on_error=True))
-        for symbol, sides in sizes.items():
-            for side, size in sides.items():
-                if size > 0:
-                    positions.append({"symbol": symbol, "side": side, "size": size,
-                                      "entry_price": prices[symbol][side], "inst_id": instruments[symbol][side],
-                                      "market_type": "spot"})
-    except Exception:
-        errors.append("brokerAccounts.snapshotPositionsFailed")
-    try:
-        rows = (client.get_open_orders(raise_on_error=True) if exchange_config.get("exchange_id") == "ibkr"
-                else client.get_orders(status="open", limit=500, raise_on_error=True))
-        for item in rows:
-            orders.append({
-                "symbol": normalize_strategy_symbol(item.get("symbol")), "market_type": "spot",
-                "exchange_order_id": str(item.get("id") or item.get("orderId") or ""),
-                "side": str(item.get("side") or item.get("action") or "").lower(),
-                "order_type": str(item.get("order_type") or item.get("orderType") or "").lower(),
-                "price": float(item.get("limit_price") or item.get("limitPrice") or 0),
-                "amount": abs(float(item.get("qty") or item.get("quantity") or 0)),
-                "filled": abs(float(item.get("filled_qty") or item.get("filled") or 0)),
-                "status": str(item.get("status") or ""),
-            })
-    except Exception:
-        orders = []
-        errors.append("brokerAccounts.snapshotOrdersFailed")
-    return [], positions, orders
+        try:
+            client = create_client(exchange_config, market_type="spot")
+            if getattr(client, "is_futures", False):
+                raise ValueError("Futures require the dedicated account endpoint")
+        except Exception:
+            errors.append("brokerAccounts.snapshotConnectionFailed")
+            return [], positions, orders, account
+        try:
+            raw_rows = client.get_positions(raise_on_error=True)
+            sizes, prices, instruments = broker_position_maps(raw_rows)
+            market = _position_market_data(raw_rows)
+            for symbol, sides in sizes.items():
+                for side, size in sides.items():
+                    if size > 0:
+                        live = market.get((symbol, side)) or {}
+                        live_size = _finite(live.get("size"))
+                        positions.append({
+                            "symbol": symbol, "side": side, "size": size,
+                            "entry_price": prices[symbol][side], "inst_id": instruments[symbol][side],
+                            "current_price": (_finite(live.get("price_weighted")) / live_size) if live_size > 0 else 0.0,
+                            "market_value": _finite(live.get("market_value")),
+                            "unrealized_pnl": _finite(live.get("unrealized_pnl")),
+                            "currency": str(live.get("currency") or "USD"),
+                            "market": str(live.get("market") or "USStock"),
+                            "market_type": "spot",
+                        })
+        except Exception:
+            errors.append("brokerAccounts.snapshotPositionsFailed")
+        try:
+            rows = (client.get_open_orders(raise_on_error=True) if is_ibkr
+                    else client.get_orders(status="open", limit=500, raise_on_error=True))
+            for item in rows:
+                orders.append({
+                    "symbol": normalize_strategy_symbol(item.get("symbol")), "market_type": "spot",
+                    "currency": str(item.get("currency") or "USD"),
+                    "market": str(item.get("market") or "USStock"),
+                    "exchange_order_id": str(item.get("id") or item.get("orderId") or ""),
+                    "side": str(item.get("side") or item.get("action") or "").lower(),
+                    "order_type": str(item.get("order_type") or item.get("orderType") or "").lower(),
+                    "price": float(item.get("limit_price") or item.get("limitPrice") or 0),
+                    "amount": abs(float(item.get("qty") or item.get("quantity") or 0)),
+                    "filled": abs(float(item.get("filled_qty") or item.get("filled") or 0)),
+                    "status": str(item.get("status") or ""),
+                })
+        except Exception:
+            orders = []
+            errors.append("brokerAccounts.snapshotOrdersFailed")
+        if is_ibkr:
+            try:
+                summary = (client.get_account_summary() or {}).get("summary") or {}
+
+                def _tag(*names: str) -> float:
+                    for name in names:
+                        item = summary.get(name)
+                        if isinstance(item, dict) and item.get("value") not in (None, ""):
+                            return _finite(item.get("value"))
+                    return 0.0
+
+                currency = ""
+                for name in ("NetLiquidation", "TotalCashValue", "BuyingPower", "AvailableFunds"):
+                    item = summary.get(name)
+                    if isinstance(item, dict) and item.get("currency"):
+                        currency = str(item["currency"])
+                        break
+                account = {
+                    "equity": _tag("NetLiquidation"),
+                    "cash": _tag("TotalCashValue"),
+                    "buying_power": _tag("BuyingPower", "AvailableFunds"),
+                    "currency": currency or "USD",
+                }
+            except Exception:
+                logger.warning("IBKR account summary failed", exc_info=True)
+        return [], positions, orders, account
+    finally:
+        # IBKR allows one TCP session per clientId. Without an explicit close the
+        # next snapshot request reconnects with the same clientId, gets "clientId
+        # already in use", and times out returning an empty snapshot.
+        if is_ibkr and client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                logger.warning("IBKR snapshot disconnect failed", exc_info=True)
 
 
 def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any]:
@@ -753,6 +846,7 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
     swap_all: List[Dict[str, Any]] = []
     spot_all: List[Dict[str, Any]] = []
     orders_all: List[Dict[str, Any]] = []
+    account: Dict[str, Any] | None = None
 
     if exchange_id == "alpaca":
         sp, st, od = _fetch_alpaca_snapshot(exchange_config, errors)
@@ -760,7 +854,7 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
         spot_all.extend(st)
         orders_all.extend(od)
     elif exchange_id in {"tiger", "webull", "forthright", "ibkr"}:
-        sp, st, od = _fetch_equity_broker_snapshot(exchange_config, errors)
+        sp, st, od, account = _fetch_equity_broker_snapshot(exchange_config, errors)
         swap_all.extend(sp)
         spot_all.extend(st)
         orders_all.extend(od)
@@ -848,6 +942,8 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
         "warnings": uniq_errors,
         "partial": bool(uniq_errors) and has_data,
     }
+    if account:
+        out["account"] = account
     if uniq_errors and not has_data:
         out["error"] = uniq_errors[0]
     elif uniq_errors:

@@ -389,6 +389,53 @@ services:
     networks:
       - quantdinger-network
 
+  # QuantDinger MCP instances for the Hermes agent profiles. Each one carries a
+  # different Agent Token, so the API scopes (R / R,W,B / R,T) are the hard
+  # permission boundary; the inbound token only protects that listener.
+  mcp-strategist:
+    profiles: ["mcp"]
+    image: ${MCP_LOCAL_IMAGE:-quantdinger-mcp:local}
+    container_name: quantdinger-mcp-strategist
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${MCP_STRATEGIST_HOST_BIND:-127.0.0.1}:${MCP_STRATEGIST_PORT:-7801}:7800"
+    environment:
+      QUANTDINGER_BASE_URL: http://backend:5000
+      QUANTDINGER_AGENT_TOKEN: ${QD_AGENT_TOKEN_STRATEGIST:-}
+      QUANTDINGER_MCP_TRANSPORT: streamable-http
+      QUANTDINGER_MCP_HOST: 0.0.0.0
+      QUANTDINGER_MCP_PORT: 7800
+      QUANTDINGER_MCP_PUBLIC_URL: ${QD_MCP_PUBLIC_URL_STRATEGIST:-http://localhost:7801}
+      QUANTDINGER_MCP_AUTH_TOKEN: ${QD_MCP_AUTH_TOKEN_STRATEGIST:-}
+      QUANTDINGER_MCP_ALLOW_HTTP: ${QUANTDINGER_MCP_ALLOW_HTTP:-true}
+    networks:
+      - quantdinger-network
+
+  mcp-trader:
+    profiles: ["mcp"]
+    image: ${MCP_LOCAL_IMAGE:-quantdinger-mcp:local}
+    container_name: quantdinger-mcp-trader
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${MCP_TRADER_HOST_BIND:-127.0.0.1}:${MCP_TRADER_PORT:-7802}:7800"
+    environment:
+      QUANTDINGER_BASE_URL: http://backend:5000
+      QUANTDINGER_AGENT_TOKEN: ${QD_AGENT_TOKEN_TRADER:-}
+      QUANTDINGER_MCP_TRANSPORT: streamable-http
+      QUANTDINGER_MCP_HOST: 0.0.0.0
+      QUANTDINGER_MCP_PORT: 7800
+      QUANTDINGER_MCP_PUBLIC_URL: ${QD_MCP_PUBLIC_URL_TRADER:-http://localhost:7802}
+      QUANTDINGER_MCP_AUTH_TOKEN: ${QD_MCP_AUTH_TOKEN_TRADER:-}
+      QUANTDINGER_MCP_ALLOW_HTTP: ${QUANTDINGER_MCP_ALLOW_HTTP:-true}
+    networks:
+      - quantdinger-network
+
   trading-worker:
     <<: *backend-runtime
     build: *backend-build
@@ -705,7 +752,7 @@ services:
   # manually configure a server URL for the one-click Docker stack.
   mobile:
     image: ${MOBILE_IMAGE:-ghcr.io/openbyteinc/quantdinger-mobile}:${MOBILE_TAG:-${IMAGE_TAG:-latest}}
-    pull_policy: always
+    pull_policy: ${MOBILE_PULL_POLICY:-always}
     container_name: quantdinger-mobile
     restart: unless-stopped
     ports:
