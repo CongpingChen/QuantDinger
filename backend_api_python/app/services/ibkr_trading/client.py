@@ -4,6 +4,7 @@ Interactive Brokers Trading Client
 Uses ib_insync library to connect to TWS or IB Gateway for trading.
 """
 
+import math
 import threading
 import asyncio
 from dataclasses import dataclass, field
@@ -15,6 +16,15 @@ from app.utils.local_brokers import require_local_desktop_brokers_allowed
 from app.services.ibkr_trading.symbols import normalize_symbol, format_display_symbol
 
 logger = get_logger(__name__)
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    """Coerce IBKR numeric fields to a finite float (NaN → default)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return number if math.isfinite(number) else float(default)
 
 
 def _ensure_event_loop():
@@ -655,33 +665,65 @@ class IBKRClient:
     def get_positions(self, *, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """
         Get current positions.
-        
+
+        Prefers ``IB.portfolio()`` because it carries live market data
+        (current price, market value, unrealized PnL) from account updates;
+        ``IB.positions()`` only has cost basis.
+
         Returns:
             List of positions
         """
         try:
             self._ensure_connected()
-            
-            positions = self._ib.positions(self._account)
+
             result = []
-            
-            for pos in positions:
-                contract = pos.contract
+            portfolio = []
+            try:
+                portfolio = self._ib.portfolio(self._account) or []
+            except Exception:
+                logger.warning("IBKR portfolio snapshot unavailable", exc_info=True)
+
+            for item in portfolio:
+                contract = getattr(item, "contract", None)
+                if contract is None or abs(_finite_float(item.position)) <= 0:
+                    continue
                 exchange = contract.exchange or contract.primaryExchange or "SMART"
-                
                 result.append({
                     "symbol": format_display_symbol(contract.symbol, exchange),
                     "ib_symbol": contract.symbol,
                     "secType": contract.secType,
                     "exchange": exchange,
                     "currency": contract.currency,
-                    "quantity": float(pos.position),
-                    "avgCost": float(pos.avgCost),
-                    "marketValue": float(pos.position) * float(pos.avgCost),
+                    "quantity": _finite_float(item.position),
+                    "avgCost": _finite_float(item.averageCost),
+                    "current_price": _finite_float(item.marketPrice),
+                    "marketValue": _finite_float(item.marketValue),
+                    "unrealizedPNL": _finite_float(item.unrealizedPNL),
+                    "realizedPNL": _finite_float(item.realizedPNL),
                 })
-            
+            if result:
+                return result
+
+            # Fallback when account updates have not populated the portfolio yet.
+            for pos in self._ib.positions(self._account):
+                contract = pos.contract
+                exchange = contract.exchange or contract.primaryExchange or "SMART"
+                result.append({
+                    "symbol": format_display_symbol(contract.symbol, exchange),
+                    "ib_symbol": contract.symbol,
+                    "secType": contract.secType,
+                    "exchange": exchange,
+                    "currency": contract.currency,
+                    "quantity": _finite_float(pos.position),
+                    "avgCost": _finite_float(pos.avgCost),
+                    "current_price": 0.0,
+                    "marketValue": 0.0,
+                    "unrealizedPNL": 0.0,
+                    "realizedPNL": 0.0,
+                })
+
             return result
-            
+
         except Exception as e:
             logger.error(f"Get positions failed: {e}")
             if raise_on_error:
