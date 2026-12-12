@@ -51,19 +51,25 @@ COPY requirements.txt requirements.lock ./
 
 # Pip: when BUILD_REGION=cn, try Aliyun PyPI first; on any failure retry default index.
 # Otherwise install from PyPI official directly.
-RUN set -eux; \
+#
+# The pip cache is a BuildKit cache mount instead of --no-cache-dir: downloaded
+# wheels survive interrupted builds, retries, --no-cache, and requirements.lock
+# edits, so only the first build pays the full ~500MB download.
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    set -eux; \
     if [ "$BUILD_REGION" = "cn" ]; then \
-      python -m pip install --no-cache-dir --timeout 180 --retries 5 --upgrade \
+      python -m pip install --timeout 180 --retries 5 --upgrade \
           -i https://mirrors.aliyun.com/pypi/simple/ \
           "pip>=26.1.2,<27"; \
-      pip install --no-cache-dir --prefer-binary --timeout 180 \
+      pip install --prefer-binary --timeout 180 \
           -i https://mirrors.aliyun.com/pypi/simple/ \
           --no-deps \
           -r requirements.lock \
-        || pip install --no-cache-dir --prefer-binary --timeout 180 --no-deps -r requirements.lock; \
+        || pip install --prefer-binary --timeout 180 --no-deps -r requirements.lock; \
     else \
-      python -m pip install --no-cache-dir --timeout 180 --retries 5 --upgrade "pip>=26.1.2,<27"; \
-      pip install --no-cache-dir --prefer-binary --timeout 180 --no-deps -r requirements.lock; \
+      python -m pip install --timeout 180 --retries 5 --upgrade "pip>=26.1.2,<27"; \
+      pip install --prefer-binary --timeout 180 --no-deps -r requirements.lock; \
     fi; \
     apt-get purge -y --auto-remove build-essential python3-dev libffi-dev libssl-dev; \
     rm -rf /var/lib/apt/lists/*

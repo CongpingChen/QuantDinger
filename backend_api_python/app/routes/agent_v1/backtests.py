@@ -8,7 +8,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from app.services.backtest_jobs import parse_backtest_date, run_backtest_job
+from app.services.backtest_jobs import (
+    parse_backtest_date,
+    run_backtest_job,
+    validate_backtest_market_data,
+)
 from app.services.billing_service import BillingError
 from app.services.strategy_v2 import StrategyV2BacktestService
 from app.utils.agent_auth import (
@@ -29,6 +33,8 @@ _BACKTEST_FIELDS = {
     "code", "startDate", "endDate", "initialCapital", "commission", "slippage",
     "leverageEnabled", "leverage", "params",
     "instrumentRulesSnapshotId",
+    "dataProvider", "dataCredentialId", "dataFeed",
+    "acknowledgeIexDataQuality",
 }
 
 
@@ -62,6 +68,12 @@ def _validate_request(body: dict) -> tuple[Any, Any]:
     params = body.get("params", {})
     if not isinstance(params, dict):
         return None, error(400, "params must be an object")
+    try:
+        validate_backtest_market_data(body)
+    except ValueError as exc:
+        return None, error(
+            400, getattr(exc, "code", "") or str(exc) or "marketData.invalidContext"
+        )
     try:
         if float(body.get("initialCapital") or 10000) <= 0:
             raise ValueError

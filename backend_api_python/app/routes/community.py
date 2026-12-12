@@ -11,7 +11,7 @@ from uuid import uuid4
 from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 
-from app.utils.auth import login_required
+from app.utils.auth import login_required, get_actual_user_id
 from app.utils.logger import get_logger
 from app.services.community_service import get_community_service
 from app.services.billing_service import get_billing_service
@@ -768,7 +768,7 @@ def review_indicator(indicator_id: int):
         
         service = get_community_service()
         success, message = service.review_indicator(
-            admin_id=g.user_id,
+            admin_id=get_actual_user_id(),
             indicator_id=indicator_id,
             action=action,
             note=note
@@ -802,7 +802,7 @@ def unpublish_indicator(indicator_id: int):
         
         service = get_community_service()
         success, message = service.unpublish_indicator(
-            admin_id=g.user_id,
+            admin_id=get_actual_user_id(),
             indicator_id=indicator_id,
             note=note
         )
@@ -827,7 +827,7 @@ def admin_delete_indicator(indicator_id: int):
         
         service = get_community_service()
         success, message = service.admin_delete_indicator(
-            admin_id=g.user_id,
+            admin_id=get_actual_user_id(),
             indicator_id=indicator_id
         )
         

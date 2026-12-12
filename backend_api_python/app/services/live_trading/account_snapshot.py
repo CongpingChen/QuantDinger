@@ -5,8 +5,10 @@ Used by broker-accounts UI (not strategy L3 ledger).
 
 from __future__ import annotations
 
-import time
 import math
+import os
+import threading
+import time
 from typing import Any, Dict, List, Tuple
 
 from app.services.exchange_execution import resolve_exchange_config
@@ -16,6 +18,23 @@ from app.services.live_trading.spot_wallet_snapshot import list_spot_wallet_posi
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# IBKR allows one TCP session per clientId. The snapshot is a read-only,
+# short-lived connection; give it its own id so the H5 refresh can never evict
+# (or be evicted by) the order/strategy worker that owns the credential id.
+_IBKR_SNAPSHOT_CLIENT_ID = 11
+_IBKR_SNAPSHOT_LOCK = threading.Lock()
+
+
+def _ibkr_snapshot_client_config(exchange_config: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the snapshot client config with a dedicated IBKR clientId."""
+    if str((exchange_config or {}).get("exchange_id") or "").strip().lower() != "ibkr":
+        return exchange_config
+    try:
+        client_id = int(os.getenv("IBKR_SNAPSHOT_CLIENT_ID", str(_IBKR_SNAPSHOT_CLIENT_ID)) or _IBKR_SNAPSHOT_CLIENT_ID)
+    except (TypeError, ValueError):
+        client_id = _IBKR_SNAPSHOT_CLIENT_ID
+    return {**exchange_config, "ibkr_client_id": client_id}
 
 
 def _user_facing_exchange_error(exc: Exception, *, context: str) -> str:
@@ -728,6 +747,15 @@ def _position_market_data(rows: List[Dict[str, Any]]) -> Dict[Tuple[str, str], D
 
 
 def _fetch_equity_broker_snapshot(exchange_config, errors):
+    is_ibkr = str((exchange_config or {}).get("exchange_id") or "").strip().lower() == "ibkr"
+    if not is_ibkr:
+        return _fetch_equity_broker_snapshot_unlocked(exchange_config, errors)
+    # Two H5 refreshes must not race for the same snapshot clientId.
+    with _IBKR_SNAPSHOT_LOCK:
+        return _fetch_equity_broker_snapshot_unlocked(exchange_config, errors)
+
+
+def _fetch_equity_broker_snapshot_unlocked(exchange_config, errors):
     from app.services.live_trading.broker_snapshot import broker_position_maps
     positions, orders = [], []
     account = None
@@ -735,7 +763,9 @@ def _fetch_equity_broker_snapshot(exchange_config, errors):
     is_ibkr = str(exchange_config.get("exchange_id") or "").strip().lower() == "ibkr"
     try:
         try:
-            client = create_client(exchange_config, market_type="spot")
+            client = create_client(
+                _ibkr_snapshot_client_config(exchange_config), market_type="spot",
+            )
             if getattr(client, "is_futures", False):
                 raise ValueError("Futures require the dedicated account endpoint")
         except Exception:

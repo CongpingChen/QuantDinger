@@ -95,6 +95,8 @@ N-scope signal-alert endpoints under `/notifications/signal-alerts` reuse the ex
 
 `GET /runtime/overview` returns compact tenant runtime state. Quick orders require T scope and an `Idempotency-Key`. Live execution additionally requires a live-capable token, server live-trading enablement, a credential reference, client-side explicit confirmation, and compliance with the token's `max_order_notional` and `max_daily_notional` caps.
 
+Paper orders are gated by deployment-wide limits that apply to every token and tenant: `AGENT_GLOBAL_MAX_ORDER_NOTIONAL` (default 2000) caps a single buy order's notional, and `AGENT_GLOBAL_MAX_POSITION_NOTIONAL` (default 10000) caps the aggregate open paper-position value after a buy. Notional is expressed in the instrument quote currency (USD for US stocks); sell orders only reduce exposure and are never blocked by either cap. The gateway prices the check from the latest 1-minute kline close (`details.price_basis="last"`), so it can differ slightly from a ticker snapshot returned by `get_price`.
+
 The emergency stop at `/quick-trade/kill-switch` requires `confirm=true`. It attempts to cancel open agent-originated live orders, cancels open paper orders, revokes all active T-scope tokens for the tenant, and returns any exchange cancellation failures for mandatory human review.
 
 Rate limiting is shared through Redis across API workers and enforces both token and tenant quotas. Responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`; `429` responses also include `Retry-After`.

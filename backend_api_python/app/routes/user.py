@@ -21,7 +21,7 @@ from app.services.user_preferences import (
     update_notification_settings as update_notification_settings_service,
 )
 from app.services.user_service import get_user_service
-from app.utils.auth import login_required, admin_required
+from app.utils.auth import login_required, admin_required, get_actual_user_id
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.utils.language import detect_request_language
@@ -222,9 +222,14 @@ def update_user():
         user_id = request.args.get('id', type=int)
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Missing user id', 'data': None}), 400
-        
+
+        actual_user_id = get_actual_user_id()
+        workspace_owner_id = getattr(g, 'user_id', None)
+        if workspace_owner_id and user_id == workspace_owner_id and actual_user_id != workspace_owner_id:
+            return jsonify({'code': 0, 'msg': 'Cannot modify the workspace owner', 'data': None}), 400
+
         data = request.get_json() or {}
-        
+
         success = get_user_service().update_user(user_id, data)
         
         if success:
@@ -246,9 +251,13 @@ def delete_user():
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Missing user id', 'data': None}), 400
         
-        # Prevent deleting self
-        if hasattr(g, 'user_id') and g.user_id == user_id:
+        # Prevent deleting self, and protect the shared workspace owner.
+        actual_user_id = get_actual_user_id()
+        workspace_owner_id = getattr(g, 'user_id', None)
+        if actual_user_id and actual_user_id == user_id:
             return jsonify({'code': 0, 'msg': 'Cannot delete yourself', 'data': None}), 400
+        if workspace_owner_id and user_id == workspace_owner_id and actual_user_id != workspace_owner_id:
+            return jsonify({'code': 0, 'msg': 'Cannot delete the workspace owner', 'data': None}), 400
         
         success = get_user_service().delete_user(user_id)
         
@@ -279,7 +288,12 @@ def reset_user_password():
         
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Missing user_id', 'data': None}), 400
-        
+
+        actual_user_id = get_actual_user_id()
+        workspace_owner_id = getattr(g, 'user_id', None)
+        if workspace_owner_id and int(user_id) == int(workspace_owner_id) and actual_user_id != workspace_owner_id:
+            return jsonify({'code': 0, 'msg': 'Cannot reset the workspace owner password', 'data': None}), 400
+
         if len(new_password) < 6:
             return jsonify({'code': 0, 'msg': 'Password must be at least 6 characters', 'data': None}), 400
         
@@ -346,7 +360,7 @@ def set_user_credits():
         if credits is None or credits < 0:
             return jsonify({'code': 0, 'msg': 'Credits must be a non-negative number', 'data': None}), 400
         
-        operator_id = getattr(g, 'user_id', None)
+        operator_id = get_actual_user_id()
         success, result = get_billing_service().set_credits(user_id, int(credits), remark, operator_id)
         
         if success:
@@ -399,7 +413,7 @@ def set_user_vip():
         else:
             return jsonify({'code': 0, 'msg': 'Provide vip_days or vip_expires_at', 'data': None}), 400
         
-        operator_id = getattr(g, 'user_id', None)
+        operator_id = get_actual_user_id()
         success, result = get_billing_service().set_vip(user_id, expires_at, remark, operator_id)
         
         if success:
@@ -454,7 +468,7 @@ def get_user_credits_log():
 def get_login_logs():
     """Paginated account login history (password / email code / OAuth)."""
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
 
@@ -479,25 +493,33 @@ def get_profile():
         from app.services.billing_service import get_billing_service
         from app.utils.db import get_db_connection
         
-        user_id = getattr(g, 'user_id', None)
-        if not user_id:
+        actual_user_id = get_actual_user_id()
+        workspace_user_id = getattr(g, 'user_id', actual_user_id)
+        if not actual_user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
-        
-        user = get_user_service().get_user_by_id(user_id)
+
+        user = get_user_service().get_user_by_id(actual_user_id)
         if not user:
             return jsonify({'code': 0, 'msg': 'User not found', 'data': None}), 404
-        
+
         # Add permissions
         user['permissions'] = get_user_service().get_user_permissions(user.get('role', 'user'))
-        
-        # Add billing info
-        billing_info = get_billing_service().get_user_billing_info(user_id)
+        user['workspace_owner_id'] = workspace_user_id
+        user['is_workspace_owner'] = int(workspace_user_id or 0) == int(actual_user_id)
+
+        # Billing/credits are workspace-shared; the login identity stays personal.
+        billing_info = get_billing_service().get_user_billing_info(workspace_user_id)
         user['billing'] = billing_info
-        
-        # Add notification settings
+        if workspace_user_id and int(workspace_user_id) != int(actual_user_id):
+            owner = get_user_service().get_user_by_id(workspace_user_id) or {}
+            for field in ('credits', 'vip_expires_at', 'vip_plan', 'vip_is_lifetime'):
+                if field in owner:
+                    user[field] = owner[field]
+
+        # Add notification settings (workspace-shared)
         with get_db_connection() as db:
             cur = db.cursor()
-            cur.execute("SELECT notification_settings FROM qd_users WHERE id = ?", (user_id,))
+            cur.execute("SELECT notification_settings FROM qd_users WHERE id = ?", (workspace_user_id,))
             row = cur.fetchone()
             cur.close()
         
@@ -540,12 +562,12 @@ def update_profile():
           Only admin can change user email via User Management.
     """
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
-        
+
         data = request.get_json() or {}
-        
+
         # Only allow updating certain fields for self-service
         # Email is NOT allowed to be changed (security: bound to account)
         allowed = {}
@@ -582,7 +604,7 @@ def update_profile():
 def get_mfa_status():
     """Get current user's authenticator-app MFA status."""
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
         from app.services.mfa_service import get_mfa_service
@@ -597,7 +619,7 @@ def get_mfa_status():
 def start_mfa_setup():
     """Start authenticator-app binding and return QR code data."""
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
         user = get_user_service().get_user_by_id(int(user_id)) or {}
@@ -617,7 +639,7 @@ def start_mfa_setup():
 def confirm_mfa_setup():
     """Confirm authenticator-app binding with a 6-digit TOTP code."""
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
         data = request.get_json() or {}
@@ -637,7 +659,7 @@ def confirm_mfa_setup():
 def disable_mfa():
     """Disable current user's authenticator-app MFA after code verification."""
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
         data = request.get_json() or {}
@@ -857,7 +879,7 @@ def test_notification_settings():
 def change_password():
     """Change current user's password."""
     try:
-        user_id = getattr(g, 'user_id', None)
+        user_id = get_actual_user_id()
         if not user_id:
             return jsonify({'code': 0, 'msg': 'Not authenticated', 'data': None}), 401
         data = request.get_json() or {}
@@ -1705,7 +1727,7 @@ def admin_toggle_system_strategy():
             target = 'stopped' if current == 'running' else 'running'
 
         executor = get_trading_executor()
-        admin_user_id = getattr(g, 'user_id', None)
+        admin_user_id = get_actual_user_id()
 
         if target == 'running':
             try:
@@ -1818,7 +1840,7 @@ def admin_delete_system_strategy():
 
         logger.info(
             'Admin %s deleted strategy %s (owner user_id=%s)',
-            getattr(g, 'user_id', None), strategy_id, st.get('user_id'),
+            get_actual_user_id(), strategy_id, st.get('user_id'),
         )
         return jsonify({'code': 1, 'msg': 'Deleted successfully', 'data': {'id': strategy_id}})
     except Exception as e:
@@ -2109,7 +2131,7 @@ def manual_confirm_order(order_id: int):
           accidentally resurrect a deliberately-cancelled refund.
     """
     try:
-        admin_user_id = getattr(g, 'user_id', None)
+        admin_user_id = get_actual_user_id()
         body = request.get_json(silent=True) or {}
         tx_hash = (body.get('tx_hash') or '').strip()
         note = (body.get('note') or '').strip()

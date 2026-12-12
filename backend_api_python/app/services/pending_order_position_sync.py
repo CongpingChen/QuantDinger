@@ -60,6 +60,22 @@ AlpacaClient = None
 _POSITION_SYNC_FD_BACKOFF_UNTIL = 0.0
 
 
+def _position_sync_client_config(exchange_config: Dict[str, Any]) -> Dict[str, Any]:
+    """Use a dedicated IBKR clientId for the read-only position sync session.
+
+    IBKR permits one TCP session per clientId. Reusing the order/strategy
+    clientId here would evict that session (error 326), so position sync
+    defaults to `IBKR_POSITION_SYNC_CLIENT_ID` (10).
+    """
+    if str((exchange_config or {}).get("exchange_id") or "").strip().lower() != "ibkr":
+        return exchange_config
+    try:
+        sync_client_id = int(os.getenv("IBKR_POSITION_SYNC_CLIENT_ID", "10") or 10)
+    except (TypeError, ValueError):
+        sync_client_id = 10
+    return {**exchange_config, "ibkr_client_id": sync_client_id}
+
+
 def _record_flat_leg_ownership_state(
     *,
     strategy_id: int,
@@ -541,6 +557,7 @@ class PendingOrderPositionSyncMixin:
                 continue
             if should_skip_position_sync(int(sid)):
                 continue
+            client = None
             try:
                 sc = load_strategy_configs(int(sid))
                 strategy_status = str(sc.get("status") or "").strip().lower()
@@ -639,8 +656,9 @@ class PendingOrderPositionSyncMixin:
                         continue
 
                     # Try to create the client; skip strategies with invalid exchange config.
+                    sync_config = _position_sync_client_config(exchange_config)
                     try:
-                        client = create_client(exchange_config, market_type=market_type)
+                        client = create_client(sync_config, market_type=market_type)
                     except Exception as e:
                         msg = str(e)
                         if is_fatal_exchange_error(msg):
@@ -1145,7 +1163,10 @@ class PendingOrderPositionSyncMixin:
 
                 if client is None:
                     try:
-                        client = create_client(exchange_config, market_type=market_type)
+                        client = create_client(
+                            _position_sync_client_config(exchange_config),
+                            market_type=market_type,
+                        )
                     except Exception as client_err:
                         logger.debug(
                             "[PositionSync] Strategy %s could not create client for flat-close reconcile: %s",
@@ -1226,3 +1247,15 @@ class PendingOrderPositionSyncMixin:
                     auto_stop_live_strategy(int(sid), msg, source="position_sync")
                 else:
                     logger.error(f"position sync: strategy_id={sid} failed: {e}", exc_info=True)
+            finally:
+                # IBKR allows one TCP session per clientId; a leaked broker
+                # session makes the next sync/order collide with `clientId
+                # already in use` (error 326). Release per strategy iteration.
+                if client is not None:
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        logger.debug(
+                            "[PositionSync] Strategy %s client disconnect failed", sid,
+                            exc_info=True,
+                        )

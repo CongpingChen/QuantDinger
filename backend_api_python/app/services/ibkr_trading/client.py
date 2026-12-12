@@ -837,10 +837,30 @@ class IBKRClient:
             
             # Request market data
             ticker = self._ib.reqMktData(contract, '', False, False)
-            
+
             # Wait for data
             self._ib.sleep(2)
-            
+
+            # Without a real-time subscription IBKR leaves the ticker empty.
+            # Retry once with delayed data (market data type 3) so callers get
+            # the last delayed quote instead of null fields. IBKR uses NaN for
+            # missing fields, which is truthy, so test for finite values.
+            def _has_quote(value) -> bool:
+                try:
+                    return math.isfinite(float(value)) and float(value) > 0
+                except (TypeError, ValueError):
+                    return False
+
+            if not any(_has_quote(v) for v in (ticker.bid, ticker.ask, ticker.last, ticker.close)):
+                try:
+                    self._ib.reqMarketDataType(3)
+                    self._ib.cancelMktData(contract)
+                    self._ib.sleep(1)
+                    ticker = self._ib.reqMktData(contract, '', False, False)
+                    self._ib.sleep(2)
+                except Exception as exc:
+                    logger.warning(f"Delayed market data fallback failed: {exc}")
+
             result = {
                 "success": True,
                 "symbol": symbol,

@@ -44,6 +44,27 @@ CREATE TABLE IF NOT EXISTS qd_user_client_sessions (
 CREATE INDEX IF NOT EXISTS idx_user_client_sessions_updated_at
     ON qd_user_client_sessions(updated_at);
 
+-- Workspace tenancy indirection: multiple login identities share one data owner.
+CREATE TABLE IF NOT EXISTS qd_workspaces (
+    id SERIAL PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL UNIQUE REFERENCES qd_users(id) ON DELETE CASCADE,
+    name VARCHAR(120) NOT NULL DEFAULT '',
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS qd_workspace_members (
+    id SERIAL PRIMARY KEY,
+    workspace_id INTEGER NOT NULL REFERENCES qd_workspaces(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES qd_users(id) ON DELETE CASCADE,
+    role VARCHAR(20) NOT NULL DEFAULT 'member'
+        CHECK (role IN ('owner', 'admin', 'member')),
+    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_members_workspace
+    ON qd_workspace_members(workspace_id);
+
 -- Note: Admin user is created automatically by the application on startup
 -- using ADMIN_USER and ADMIN_PASSWORD from environment variables
 
@@ -2090,6 +2111,19 @@ CREATE TABLE IF NOT EXISTS qd_exchange_credentials (
 );
 
 CREATE INDEX IF NOT EXISTS idx_exchange_credentials_user_id ON qd_exchange_credentials(user_id);
+
+-- Per-user default market-data provider for strategy execution.
+CREATE TABLE IF NOT EXISTS qd_user_market_data_settings (
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    market VARCHAR(32) NOT NULL,
+    provider VARCHAR(32) NOT NULL DEFAULT 'system',
+    credential_id INTEGER NOT NULL DEFAULT 0,
+    feed VARCHAR(16) NOT NULL DEFAULT 'iex',
+    adjustment VARCHAR(16) NOT NULL DEFAULT 'raw',
+    accept_iex_data_quality BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (user_id, market)
+);
 
 -- =============================================================================
 -- 14. Manual Positions

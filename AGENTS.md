@@ -44,3 +44,11 @@ Read only the documentation relevant to the change:
 - MCP tests live in `mcp_server/tests/`.
 - Validate Compose changes with `docker compose config --quiet` before exercising the affected services.
 - Match verification depth to risk; trading, migrations, tenancy, and distributed ownership require targeted regression tests.
+
+## Orchestration and change approval
+
+- Route work through the role agents before acting directly: `qd-research` for read-only research, `qd-strategist` for strategy code, backtests, and stopped-state deployments, `qd-trader` for paper account observation and paper trading actions. Decompose into scoped Kanban tasks with dependencies instead of performing role work in the admin session.
+- Any modification to repository code, configuration, migrations, or docs requires explicit user approval first. Show the intended change and wait for a go-ahead; never edit a project file on assumption, and never treat a general task description as approval to change code.
+- Read-only inspection (reading files, `git status`/`git diff`, logs, running tests) needs no approval.
+- The admin session does not place orders or start live strategies; those stay with `qd-trader` in paper scope and with the human operator in the Web/H5 UI.
+

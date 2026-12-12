@@ -83,7 +83,11 @@
           "slippage":         { "type": "number", "nullable": true },
           "leverageEnabled":  { "type": "boolean", "default": false },
           "leverage":         { "type": "number", "default": 1 },
-          "params":           { "type": "object" }
+          "params":           { "type": "object" },
+          "dataProvider":     { "type": "string", "enum": ["system", "alpaca"], "default": "system", "description": "Market data provider for this backtest run" },
+          "dataCredentialId": { "type": "integer", "minimum": 0, "description": "Owned Alpaca credential; required when dataProvider=alpaca" },
+          "dataFeed":         { "type": "string", "enum": ["iex"], "default": "iex", "description": "Alpaca feed; only IEX is supported without a SIP subscription" },
+          "acknowledgeIexDataQuality": { "type": "boolean", "default": false, "description": "Required when dataProvider=alpaca; acknowledges IEX-only volume" }
         }
       },
       "StrategyDeploymentRequest": {

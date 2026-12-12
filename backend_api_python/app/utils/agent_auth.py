@@ -371,7 +371,7 @@ def _lookup_token(raw_token: str) -> Optional[dict]:
                    u.role AS owner_role
             FROM qd_agent_tokens t
             JOIN qd_users u ON u.id = t.user_id
-            WHERE t.token_hash = %s
+            WHERE t.token_hash = %s AND u.status = 'active'
             """,
             (token_hash,),
         )
@@ -635,9 +635,20 @@ def agent_required(scope: str = SCOPE_R):
                 _audit(scope, 403, {"reason": "owner_role"}, int((time.time() - t0) * 1000))
                 return resp, code
 
+            actual_user_id = int(row["user_id"])
+            try:
+                from app.services.workspace import tenant_owner_id
+                tenant_user_id = int(tenant_owner_id(actual_user_id) or actual_user_id)
+            except Exception:
+                logger.warning(
+                    "agent workspace owner resolution failed for user %s",
+                    actual_user_id,
+                )
+                tenant_user_id = actual_user_id
+
             rate = _check_rate_limit(
                 row["id"],
-                row["user_id"],
+                tenant_user_id,
                 int(row.get("rate_limit_per_min") or 60),
             )
             if not bool(rate["allowed"]):
@@ -647,7 +658,8 @@ def agent_required(scope: str = SCOPE_R):
                 return _with_rate_headers(make_response(resp, code), rate)
 
             g.agent_token = row
-            g.agent_user_id = int(row["user_id"])
+            g.agent_actual_user_id = actual_user_id
+            g.agent_user_id = tenant_user_id
             idempotency_key = (request.headers.get("Idempotency-Key") or "").strip()
             needs_idempotency = request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and scope in {
                 SCOPE_W, SCOPE_B, SCOPE_N, SCOPE_T,
@@ -770,7 +782,16 @@ def current_token() -> dict:
 
 
 def current_user_id() -> int:
+    """Effective data subject for agent calls (workspace owner)."""
     return int(getattr(g, "agent_user_id", 0) or 0)
+
+
+def current_actual_user_id() -> int:
+    """Real token owner (login identity), retained for audit/identity paths."""
+    actual = getattr(g, "agent_actual_user_id", None)
+    if actual is None:
+        actual = getattr(g, "agent_user_id", 0)
+    return int(actual or 0)
 
 
 def market_allowed(market: str) -> bool:

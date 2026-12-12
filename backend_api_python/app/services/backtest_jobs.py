@@ -5,6 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Callable
 
+from app.data_sources.market_data_context import (
+    MarketDataContext,
+    MarketDataContextError,
+    normalize_context,
+    system_context,
+)
 from app.services.backtest_execution import (
     default_commission_if_missing,
     default_slippage_if_missing,
@@ -27,6 +33,76 @@ def parse_backtest_date(value: Any) -> datetime | None:
         except ValueError:
             continue
     raise ValueError(f"Invalid date: {text}")
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def validate_backtest_market_data(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate backtest provider fields without touching credentials."""
+    raw_provider = (
+        payload.get("dataProvider")
+        or payload.get("data_provider")
+        or "system"
+    )
+    provider = str(raw_provider).strip().lower() or "system"
+    if provider == "system":
+        return {"provider": "system", "credential_id": 0, "feed": "iex"}
+    if provider != "alpaca":
+        raise MarketDataContextError("marketData.unsupportedProvider")
+
+    credential_raw = (
+        payload.get("dataCredentialId")
+        or payload.get("data_credential_id")
+    )
+    try:
+        credential_id = int(credential_raw or 0)
+    except (TypeError, ValueError) as exc:
+        raise MarketDataContextError(
+            "marketData.credentialRequired"
+        ) from exc
+    if credential_id <= 0:
+        raise MarketDataContextError("marketData.credentialRequired")
+
+    if not _truthy(
+        payload.get("acknowledgeIexDataQuality")
+        or payload.get("acknowledge_iex_data_quality")
+    ):
+        raise MarketDataContextError(
+            "marketData.iexAcknowledgementRequired"
+        )
+
+    feed = str(payload.get("dataFeed") or payload.get("data_feed") or "iex").strip().lower()
+    if feed != "iex":
+        raise MarketDataContextError("marketData.alpacaSipRequired")
+
+    return {
+        "provider": "alpaca",
+        "credential_id": credential_id,
+        "feed": feed,
+    }
+
+
+def build_market_data_context(
+    payload: dict[str, Any], user_id: int
+) -> MarketDataContext:
+    """Build the run-scoped provider context; system stays the default."""
+    spec = validate_backtest_market_data(payload)
+    if spec["provider"] == "system":
+        return system_context()
+    return normalize_context(
+        MarketDataContext(
+            provider="alpaca",
+            user_id=int(user_id or 0),
+            credential_id=int(spec["credential_id"]),
+            feed=spec["feed"],
+        )
+    )
 
 
 def run_backtest_job(
@@ -55,8 +131,10 @@ def run_backtest_job(
         if on_progress:
             on_progress(event)
 
+    user_id = int(payload.get("__user_id") or 1)
+    market_data_context = build_market_data_context(payload, user_id)
     run_id, result = (service or _backtest).run(
-        user_id=int(payload.get("__user_id") or 1),
+        user_id=user_id,
         code=code,
         start_date=start_date,
         end_date=end_date.replace(hour=23, minute=59, second=59),
@@ -74,6 +152,7 @@ def run_backtest_job(
         ).strip(),
         persist=bool(payload.get("persist", True)),
         on_progress=report_progress if on_progress else None,
+        market_data_context=market_data_context,
     )
     if on_progress and not emitted_progress:
         on_progress({"phase": "finalizing", "percent": 95})

@@ -60,6 +60,9 @@ from app.services.strategy_v2 import (
     StrategyV2BacktestService,
     inspect_strategy_v2,
 )
+from app.data_sources.market_data_context import MarketDataContextError
+from app.services.market_data_provider_router import MarketDataProviderRouter
+from app.services.market_data_settings import resolve_strategy_market_data_context
 from app.services.strategy_v2.live_execution import LiveOrderRequest, StrategyV2OrderGateway
 from app.services.strategy_v2.instruments import instrument_key_from_metadata, parse_instrument
 from app.services.strategy_v2.sandbox import (
@@ -80,6 +83,18 @@ __all__ = ["TradingExecutor", "live_history_days"]
 # Compatibility name for internal integrations and tests. The implementation
 # is the credential-free process proxy, never the in-process runtime session.
 StrategyV2LiveSession = IsolatedStrategyV2LiveSession
+
+
+def _market_data_context_kwargs(context) -> dict[str, Any]:
+    """Pass provider context only for non-default providers.
+
+    Several tests and extension points monkeypatch the price helpers with
+    narrow signatures; keeping system calls unchanged preserves them.
+    """
+    if context is None:
+        return {}
+    provider = str(getattr(context, "provider", "") or "").strip().lower()
+    return {"data_context": context} if provider == "alpaca" else {}
 
 
 def _runtime_position_key(symbol: object, position_side: object = "") -> str:
@@ -791,6 +806,20 @@ class TradingExecutor:
             user_id = int(strategy.get("user_id") or 0)
             trading_config = _json_object(strategy.get("trading_config"))
             exchange_config = _json_object(strategy.get("exchange_config"))
+            try:
+                market_data_context = resolve_strategy_market_data_context(
+                    trading_config,
+                    user_id,
+                    market=str(strategy.get("market_category") or ""),
+                )
+            except MarketDataContextError as exc:
+                append_strategy_log(
+                    strategy_id,
+                    "error",
+                    f"Market data provider configuration invalid ({exc.code}); "
+                    "strategy execution is paused.",
+                )
+                raise
             execution_mode = str(strategy.get("execution_mode") or "signal").strip().lower()
             if execution_mode not in {"signal", "live"}:
                 raise RuntimeError("strategyV2.invalidExecutionMode")
@@ -862,6 +891,7 @@ class TradingExecutor:
                     manifest=program.manifest,
                     end_date=frame_end,
                     warning_state=frame_warning_state,
+                    **_market_data_context_kwargs(market_data_context),
                     warn=lambda message: append_strategy_log(
                         strategy_id,
                         "warning",
@@ -920,12 +950,16 @@ class TradingExecutor:
             def runtime_prices() -> dict[str, float]:
                 priced = pricing_members(candidates, positions)
                 if execution_mode != "live":
-                    return self._live_prices(priced)
+                    return self._live_prices(
+                        priced,
+                        **_market_data_context_kwargs(market_data_context),
+                    )
                 return self._execution_account_prices(
                     priced,
                     exchange_config,
                     runtime_price_client,
                     equity_quotes=equity_quotes,
+                    **_market_data_context_kwargs(market_data_context),
                 )
 
             initial_capital = float(
@@ -1014,6 +1048,11 @@ class TradingExecutor:
                     exchange_config=exchange_config,
                     initial_capital=initial_capital,
                     notification_config=_json_object(strategy.get("notification_config")),
+                    **(
+                        {"market_data_context": market_data_context}
+                        if getattr(market_data_context, "provider", "") == "alpaca"
+                        else {}
+                    ),
                 )
                 return
             price_feed_meta = {
@@ -1560,6 +1599,7 @@ class TradingExecutor:
                                     exchange_config,
                                     runtime_price_client,
                                     equity_quotes=equity_quotes,
+                                    **_market_data_context_kwargs(market_data_context),
                                 )
                                 daily_price_clock = time.monotonic()
                                 for symbol_key, value in daily_prices.items():
@@ -2303,6 +2343,7 @@ class TradingExecutor:
         exchange_config: Dict[str, Any],
         initial_capital: float,
         notification_config: Dict[str, Any],
+        market_data_context: Any = None,
     ):
         from app.services.grid.runner import GridRestingRunner
         from app.services.live_trading.account_configuration import configure_derivatives_account
@@ -2367,7 +2408,10 @@ class TradingExecutor:
 
         key = str(primary.get("key") or "")
         frame = frames.get(key)
-        initial_prices = self._live_prices(candidates)
+        initial_prices = self._live_prices(
+            candidates,
+            **_market_data_context_kwargs(market_data_context),
+        )
         initial_price = float(initial_prices.get(key) or 0)
         if initial_price <= 0 and frame is not None and not frame.empty:
             initial_price = float(frame["close"].iloc[-1])
@@ -2458,6 +2502,7 @@ class TradingExecutor:
                 candidates,
                 bound_exchange_config,
                 client_holder,
+                **_market_data_context_kwargs(market_data_context),
             ),
         )
         try:
@@ -3133,6 +3178,10 @@ class TradingExecutor:
             raise RuntimeError(f"strategyV2.orderKindUnsupported:{intent.kind}")
         if not math.isfinite(target):
             raise RuntimeError("strategyV2.invalidOrderSize")
+        # IBKR rejects fractional share orders submitted through the API
+        # (error 10243), so whole-share markets must trade integral quantities.
+        if str(getattr(intent, "symbol", "") or "").startswith("USStock:"):
+            target = math.copysign(math.floor(abs(target) + 1e-9), target)
         return target
 
     @staticmethod
@@ -3314,7 +3363,12 @@ class TradingExecutor:
         return positions_by_symbol(self, strategy_id, candidates, strategy or self._load_strategy(strategy_id))
 
     @staticmethod
-    def _live_prices(candidates: list[dict[str, Any]], *, equity_quotes=None) -> dict[str, float]:
+    def _live_prices(
+        candidates: list[dict[str, Any]],
+        *,
+        equity_quotes=None,
+        data_context=None,
+    ) -> dict[str, float]:
         prices: dict[str, float] = {}
         groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for member in candidates:
@@ -3327,9 +3381,10 @@ class TradingExecutor:
         for (market, exchange_id, market_type), members in groups.items():
             try:
                 symbols = [str(member.get("symbol") or "") for member in members]
-                quotes = DataSourceFactory.get_tickers(
-                    market,
-                    symbols,
+                quotes = MarketDataProviderRouter.get_tickers(
+                    context=data_context,
+                    market=market,
+                    symbols=symbols,
                     exchange_id=exchange_id or None,
                     market_type=market_type or None,
                 )
@@ -3359,6 +3414,7 @@ class TradingExecutor:
         client_holder: dict[str, Any],
         *,
         equity_quotes=None,
+        data_context=None,
     ) -> dict[str, float]:
         exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
         mark_first = [
@@ -3374,6 +3430,8 @@ class TradingExecutor:
             ).strip().lower() in {"spot", "swap"} and member not in mark_first
         ]
         quote_options = {"equity_quotes": equity_quotes} if equity_quotes is not None else {}
+        if data_context is not None:
+            quote_options["data_context"] = data_context
         prices = cls._live_prices(standard_candidates, **quote_options) if standard_candidates else {}
         from app.services.live_trading.factory import create_client
         from app.services.live_trading.symbols import to_okx_spot_inst_id, to_okx_swap_inst_id

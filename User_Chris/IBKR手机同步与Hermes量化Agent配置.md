@@ -18,7 +18,7 @@
   - [6. IBKR 连接稳定性修复](#6-ibkr-连接稳定性修复)
   - [7. 手机侧验证清单](#7-手机侧验证清单)
 - [第二部分：Hermes 三 Agent 量化交易配置](#第二部分hermes-三-agent-量化交易配置)
-  - [8. 角色与权限](#8-角色与权限)
+  - [8. 角色与权限](#8-角色与权限)  
   - [9. 整体架构](#9-整体架构)
   - [10. 签发 Agent Token](#10-签发-agent-token)
   - [11. 启动 MCP 实例](#11-启动-mcp-实例)
@@ -243,7 +243,11 @@ H5 上应看到：
 - 持仓行：成本价、当前价、市值、浮盈亏；
 - 货币显示为 USD，不再出现 `—`。
 
-> 移动端资源文件名会随构建变化。PWA 有缓存时，关掉重开或清除站点数据。
+> 移动端 `/assets/*` 是 `Cache-Control: immutable`，以文件名做缓存键。本地覆盖补丁时
+> **不能**直接覆盖同名 `CredentialDetail-<hash>.js`，否则手机永远使用旧缓存，表现为
+> “后端有数据、手机没数据”。正确做法：补丁放到新文件名
+> （本机为 `CredentialDetail-CeGAdTtv-patched.js`），并在 `index.html` 插入 import map
+> 把旧 URL 重映射到新文件。`index.html` 是 `no-cache`，手机刷新即可生效。
 
 ---
 
@@ -302,8 +306,19 @@ API connection failed: TimeoutError()
 
 **验证**：连续两次 `fetch_account_snapshot` 都能返回持仓，且日志无 `already in use`。
 
+**补强（2026-12-05）**：H5 快照改为使用独立的只读 clientId，不再复用策略/下单凭据里的
+`ibkr_client_id`：
+
+```ini
+IBKR_SNAPSHOT_CLIENT_ID=11
+```
+
+本机策略/下单会话是 `9`，快照是 `11`，互不驱逐。之前两者共用 `9` 时，任一进程持有会话，
+另一边就会报 `Error 326: client id is already in use`，快照返回
+`brokerAccounts.snapshotConnectionFailed`，H5 上账户概览和持仓就都是空的。
+
 > 仍有一个小概率：两个 gunicorn worker 同一瞬间发起请求可能撞同一个 clientId。
-> 目前 H5 页面加载只发一次快照，基本碰不到；如果以后多端同时刷新还偶发，再加 Redis 跨进程锁。
+> 快照现在会在单个 API 进程内串行；如果以后多端同时刷新还偶发，再加 Redis 跨进程锁。
 
 ---
 
@@ -341,6 +356,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://<TAILSCALE_IP>:8889/
 | 研究员 | `qd-research` | `hermes-research`，`R` | `127.0.0.1:7800` | 行情、研究、只读 |
 | 策略工程师 | `qd-strategist` | `hermes-strategist`，`R,W,B` | `127.0.0.1:7801` | 写策略、编译、回测、建停止态部署 |
 | 交易执行员 | `qd-trader` | `hermes-trader-paper`，`R,T` | `127.0.0.1:7802` | 模拟盘观测、下单、撤单、停策略、急停 |
+| 管理员/编排者 | `qd_admin` | 无（不走 Agent Gateway） | — | 仓库文件编辑、终端、构建/测试、Kanban 分派与监督 |
 
 交易 token 限制：
 
@@ -348,13 +364,21 @@ curl -s -o /dev/null -w "%{http_code}\n" http://<TAILSCALE_IP>:8889/
 - `markets=USStock`
 - `instruments=AAPL,MSFT,SPY,TSLA`
 - `max_order_notional=2000`
-- `max_daily_notional=10000`
+- `max_daily_notional=1000000`
 - 有效期 30 天（研究与策略 token 为 90 天）
 
-> 限额最初设 200/500 太低：SPY 1 股约 $724，会被直接拒绝；已调整为 2000/10000。
+> 限额最初设 200/500 太低：SPY 1 股约 $724，会被直接拒绝；后调整为 2000/10000，
+> 2026-12-05 又按需求提高为单笔 1,000,000 / 每日 1,000,000（仅 `hermes-trader-paper`）。
+> 2026-12-06 按需求改回：单笔买入 ≤ 2000 USD、单租户总买入持仓 ≤ 10000 USD，并升级为
+> 部署级全局硬限制 `AGENT_GLOBAL_MAX_ORDER_NOTIONAL` / `AGENT_GLOBAL_MAX_POSITION_NOTIONAL`，
+> 对所有 token、所有租户生效（paper 下单路径也校验；卖出只减仓，不受这两项限制）。
 
 **策略 agent 不能启动部署**：Agent Gateway 没有 start 端点；创建出来的是停止态部署，
 启动由人在 Web/H5 里做。交易 agent 可以停止运行中的策略。
+
+**`qd_admin` 不持有 Agent Token，也不挂 QuantDinger MCP**：它通过终端/文件工具直接改仓库，
+通过 Kanban 把一个目标拆成任务派给上面三个 profile，并跟踪/验收结果。它自己不下单，
+交易动作仍只由 `qd-trader` 在 paper 范围内执行。
 
 ---
 
@@ -364,6 +388,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://<TAILSCALE_IP>:8889/
 Hermes (qd-research)   ──MCP──▶ :7800 ──Agent Token R──────▶ backend /api/agent/v1
 Hermes (qd-strategist) ──MCP──▶ :7801 ──Agent Token R,W,B──▶ backend /api/agent/v1
 Hermes (qd-trader)     ──MCP──▶ :7802 ──Agent Token R,T────▶ backend /api/agent/v1
+Hermes (qd_admin)      ──Kanban──▶ 分派任务给以上三个 profile / 直接编辑仓库
 ```
 
 两层认证：
@@ -396,7 +421,7 @@ curl -X POST http://localhost:5000/api/agent/v1/me/tokens \
     "rate_limit_per_min": 30,
     "expires_in_days": 30,
     "max_order_notional": 2000,
-    "max_daily_notional": 10000
+    "max_daily_notional": 1000000
   }'
 ```
 
@@ -465,7 +490,7 @@ asyncio.run(main())
 PY
 ```
 
-预期：`scopes=["R","T"]`、`paper_only=true`、限额 2000/10000。
+预期：`scopes=["R","T"]`、`paper_only=true`、限额 1000000/1000000。
 
 ---
 
@@ -477,6 +502,8 @@ PY
 hermes profile create qd-research --clone
 hermes profile create qd-strategist --clone
 hermes profile create qd-trader --clone
+hermes profile create qd_admin --clone-from default \
+  --description "QuantDinger 项目管理员与编排者：代码/文档/配置修改，创建并分派 Kanban 任务给 qd-research、qd-strategist、qd-trader，监督执行与验收"
 ```
 
 ### 12.2 写入 MCP 入站 token
@@ -572,6 +599,64 @@ mcp_servers:
 
 > 工具白名单只是 UX 收窄；真正的硬边界是 Agent Token 的 scopes 和限额。
 
+### 12.6 `qd_admin`（项目管理员 / 编排者）
+
+`qd_admin` 是第四个 profile，不参与 Agent Gateway 的 token 体系，职责有两块：
+
+1. **项目管理员**：`cli` 平台启用了 `coding` 工具集（文件、终端、代码执行、web、skills 等），
+   可以直接修改 `E:\Quant\TriUnity_Quant_Codex\QuantDinger` 下的代码、文档和配置、跑测试。
+2. **编排者**：启用 `kanban` 工具集，用 `kanban_create` / `kanban_link` / `kanban_list` /
+   `kanban_show` / `kanban_comment` 把任务派给 `qd-research`、`qd-strategist`、`qd-trader`，
+   并跟踪、验收、返工或升级阻塞。
+
+工具集配置（`~/.hermes/profiles/qd_admin/config.yaml`）：
+
+```yaml
+terminal:
+  cwd: 'E:\Quant\TriUnity_Quant_Codex\QuantDinger'
+
+platform_toolsets:
+  cli: [coding, kanban]
+  telegram: [web, kanban]
+  discord: [web, kanban]
+  whatsapp: [web, kanban]
+  slack: [web, kanban]
+  signal: [web, kanban]
+```
+
+> 本地 CLI 有文件/终端权限；消息平台只能建 Kanban 任务，不能直接改文件或执行命令，
+> 避免远程消息通道获得仓库写权限。
+
+启动与使用：
+
+```bash
+hermes -p qd_admin chat
+```
+
+示例指令：
+
+```text
+把“给 SPY 设计一个均线策略并在模拟盘验证”拆成任务：
+qd-research 先做参数调研，qd-strategist 写 Strategy V2 并回测，
+最后建一张 qd-trader 的监控任务；依赖关系用 parents 连起来。
+```
+
+监控：
+
+```bash
+hermes kanban list
+hermes kanban show <task_id>
+hermes kanban dispatch          # 手动触发一次调度（网关默认每 60s 自动调度）
+hermes kanban archive <task_id>
+```
+
+worker 由 gateway dispatcher 以 `hermes -p <assignee>` 启动，各自读取自己的
+`config.yaml`、`.env`、SOUL.md 和工具集；`qd-trader` worker 仍然只有 paper 的 R/T 权限。
+
+已用三条一次性任务验证：`qd-research`、`qd-strategist`、`qd-trader` 均能被 `qd_admin`
+创建并由 dispatcher 拉起，`whoami` 分别返回 `R`、`B,R,W`、`R,T`（交易单笔限额 100 万），
+测试任务已归档。
+
 ---
 
 ## 13. Hermes 单网关迁移
@@ -636,6 +721,7 @@ hermes gateway list
 hermes -p qd-research chat      # 看行情、研究
 hermes -p qd-strategist chat    # 写策略、编译、回测
 hermes -p qd-trader chat        # 模拟盘观测、下单、撤单、停策略、急停
+hermes -p qd_admin chat         # 改仓库 + 用 Kanban 分派和验收上面三个角色
 ```
 
 不需要手动起 profile 网关，host gateway 会自动服务。
@@ -643,6 +729,9 @@ hermes -p qd-trader chat        # 模拟盘观测、下单、撤单、停策略�
 ### 14.2 推荐工作流
 
 ```
+qd_admin  拆解目标 → Kanban 建任务/连依赖 → 监督与验收
+      │
+      ▼
 qd-research  研究 → 候选池/参数建议
       │
       ▼
@@ -682,9 +771,9 @@ hermes -p qd-trader -z "调用 get_account_snapshot 查询 credential_id=1，只
 | 边界 | 说明 |
 |---|---|
 | Agent Token | scopes + 白名单 + 限额 + paper_only；后端强制 |
-| Hermes 工具集 | 三个 profile 只挂对应 MCP，无 terminal/file/code_execution |
+| Hermes 工具集 | 三个业务 profile 只挂对应 MCP，无 terminal/file/code_execution；`qd_admin` 的 CLI 才有文件/终端权限，消息平台仅 `web,kanban` |
 | 下单确认 | `place_quick_order` 必须 `confirm_order=true`；实盘 token 还要 `confirm_live_trading=true` |
-| 限额 | 单笔 2000 / 每日 10000（当前交易 token） |
+| 限额 | 单笔 1,000,000 / 每日 1,000,000（当前交易 token） |
 | 幂等 | 所有写操作必须带 `idempotency_key` |
 | 急停 | `emergency_stop_trading` 撤销该租户所有 T token，并尝试撤掉 agent 发起的实盘单 |
 | 秘密 | MCP 响应脱敏；Agent Token 存在项目 `.env`，MCP 入站 token 存在 profile `.env` |
@@ -791,18 +880,19 @@ hermes gateway restart
 | 通知渠道 | `backend_api_python/app/services/signal_notifier.py` |
 | Compose（mobile/mcp） | `docker-compose.yml` |
 | 项目环境变量 | `.env` |
-| 移动端本地构建 | `$HOME/QuantInvest/QuantDinger-Mobile-local/` |
-| Hermes profiles | `~/.hermes/profiles/` 下的 `qd-research`、`qd-strategist`、`qd-trader` |
+| 移动端本地构建（macOS） | `$HOME/QuantInvest/QuantDinger-Mobile-local/` |
+| 移动端覆盖式补丁（Windows） | `C:\Users\ta\quantdinger-mobile-patch\` |
+| Hermes profiles | `~/.hermes/profiles/` 下的 `qd-research`、`qd-strategist`、`qd-trader`、`qd_admin` |
 | Hermes 配置 | `~/.hermes/config.yaml` |
 | MCP 包 | `mcp_server/` |
 
 ## 21. 注意事项与待办
 
 - [ ] **企业微信推送**：需要 Webhook URL；写入策略 `notification_config` 后测试。群机器人只能单向推送。
-- [ ] **模拟盘下单最终验证**：确认门已验证；需要时可让交易 agent 下 1 股 SPY paper 市价单（约 $724，在 2000 限额内）。
+- [ ] **模拟盘下单最终验证**：确认门已验证；需要时可让交易 agent 下 1 股 SPY paper 市价单（约 $724，在 100 万限额内）。
 - [ ] **Token 到期**：研究/策略 90 天、交易 30 天，到期前轮换。
 - [ ] **Mac 不休眠**：H5、IB Gateway、trading worker 都在本机。
 - [ ] **IB Gateway 掉线**：重启 `IB Gateway 10.53.app`，等 4002 监听后再刷新 H5。
-- [ ] **移动端上游更新**：`latest` 镜像更新后，`CredentialDetail` 的哈希会变；需要重新运行 `build.sh` 并确认补丁仍能应用。
+- [ ] **移动端上游更新**：`latest` 镜像更新后，`CredentialDetail` 的哈希会变；需要重新运行 `build.sh` 并确认补丁仍能应用。若是覆盖式补丁镜像，必须使用新文件名 + import map（见 4.4 的缓存说明），不能覆盖同名 chunk。
 - [ ] **Hermes 网关**：已迁移到单 host gateway；以后新增 profile 会被自动 rescan 服务。
 - [ ] **`WEIXIN_TOKEN`**：当前只在 `default`；`ecom`/`mydoctor` 需要各自 bot token 时再配置。

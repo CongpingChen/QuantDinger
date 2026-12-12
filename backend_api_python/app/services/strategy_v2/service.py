@@ -13,6 +13,11 @@ from typing import Any, Callable
 import pandas as pd
 
 from app.data_sources.errors import MarketDataUnavailableError
+from app.data_sources.market_data_context import (
+    MarketDataContext,
+    normalize_context,
+    system_context,
+)
 from app.services.backtest.metrics import (
     benchmark_level_curve,
     calculate_benchmark_relative_metrics,
@@ -28,6 +33,7 @@ from app.services.factors import FactorError
 from app.services.custom_factors import get_custom_factor
 from app.services.instrument_rules import InstrumentRulesProvider, get_instrument_rules_provider
 from app.services.market.instrument_products import PRODUCT_CRYPTO
+from app.services.market_data_settings import resolve_user_market_data_context
 from app.services.market.product_catalog import get_catalog_product
 from app.services.universe import UniverseService, get_universe_service
 from app.utils.logger import get_logger
@@ -53,6 +59,20 @@ from .storage import StrategyBacktestRepository, compact_backtest_result
 
 
 logger = get_logger(__name__)
+
+
+def _frame_context_kwargs(
+    context: MarketDataContext | None,
+) -> dict[str, Any]:
+    """Pass provider context only for non-default providers.
+
+    Custom frame fetchers predate the provider argument; keeping system calls
+    unchanged preserves their signatures.
+    """
+    if context is None:
+        return {}
+    provider = str(getattr(context, "provider", "") or "").strip().lower()
+    return {"data_context": context} if provider == "alpaca" else {}
 
 
 def strategy_universe_symbol_limit(frequency: str) -> int:
@@ -554,8 +574,11 @@ class StrategyV2BacktestService:
         instrument_rules_snapshot_id: str = "",
         analysis_only: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
+        market_data_context: MarketDataContext | None = None,
     ) -> tuple[int | None, dict[str, Any]]:
         started_at = perf_counter()
+        if market_data_context is not None:
+            market_data_context = normalize_context(market_data_context)
 
         def emit(phase: str, percent: int, **details: Any) -> None:
             if on_progress:
@@ -564,6 +587,13 @@ class StrategyV2BacktestService:
         emit("preparing", 5)
         program = inspect_strategy_v2(code)
         manifest = program.manifest
+        if market_data_context is None:
+            markets = {str(item or "").strip() for item in manifest.markets}
+            market_data_context = (
+                resolve_user_market_data_context(user_id, "USStock")
+                if markets == {"USStock"}
+                else system_context()
+            )
         custom_factor_cache = {
             str(reference).lower(): get_custom_factor(user_id, reference)
             for reference in manifest.factor_dependencies
@@ -618,6 +648,7 @@ class StrategyV2BacktestService:
             manifest.frequencies,
             fetch_starts,
             end_date,
+            data_context=market_data_context,
         )
         frames = frequency_frames.get(frequency, {})
         if not frames:
@@ -811,6 +842,7 @@ class StrategyV2BacktestService:
                         end_date,
                         market_type=benchmark_spec.market_type,
                         exchange_id=benchmark_spec.exchange_id,
+                        **_frame_context_kwargs(market_data_context),
                     )
                 except Exception as exc:
                     benchmark_error = str(exc)[:240]
@@ -865,6 +897,14 @@ class StrategyV2BacktestService:
             if benchmark_spec is not None and benchmark_frame is not None and not benchmark_frame.empty
             else None,
         }
+        if market_data_context.is_alpaca:
+            quality = market_data_context.public_metadata()
+            result["dataProvider"] = quality["provider"]
+            result["dataFeed"] = quality["feed"]
+            result["dataQuality"] = quality
+            result["dataProvenance"]["provider"] = quality["provider"]
+            result["dataProvenance"]["feed"] = quality["feed"]
+            result["dataProvenance"]["volumeScope"] = quality["volumeScope"]
         execution_count = int(result.get("totalExecutions") or 0)
         closed_count = int(result.get("totalTrades") or 0)
         result["resultStatus"] = (
@@ -991,6 +1031,8 @@ class StrategyV2BacktestService:
         frequency: str,
         start_date: datetime,
         end_date: datetime,
+        *,
+        data_context: MarketDataContext | None = None,
     ) -> tuple[dict[str, pd.DataFrame], list[dict[str, Any]]]:
         frames: dict[str, pd.DataFrame] = {}
         skipped: list[dict[str, Any]] = []
@@ -1006,6 +1048,7 @@ class StrategyV2BacktestService:
                 exchange_id=member.get("exchange_id") or "",
                 instrument_id=member.get("instrument_id") or "",
                 api_family=member.get("api_family") or "",
+                **_frame_context_kwargs(data_context),
             )
             return member, frame
 
@@ -1039,6 +1082,8 @@ class StrategyV2BacktestService:
         frequencies: tuple[str, ...],
         start_dates: dict[str, datetime],
         end_date: datetime,
+        *,
+        data_context: MarketDataContext | None = None,
     ) -> tuple[dict[str, dict[str, pd.DataFrame]], list[dict[str, Any]]]:
         """Load every declared timeframe and retain only complete symbol bundles."""
         bundles: dict[str, dict[str, pd.DataFrame]] = {
@@ -1057,6 +1102,7 @@ class StrategyV2BacktestService:
                 exchange_id=member.get("exchange_id") or "",
                 instrument_id=member.get("instrument_id") or "",
                 api_family=member.get("api_family") or "",
+                **_frame_context_kwargs(data_context),
             )
             return member, frequency, frame
 

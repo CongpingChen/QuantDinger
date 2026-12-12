@@ -442,6 +442,10 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261126_instrument_board_lots.sql",
             )
             _apply_migration_component(
+                conn, logger, name="workspaces-20261205",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261205_workspaces.sql",
+            )
+            _apply_migration_component(
                 conn,
                 logger,
                 name="market-symbols-master",

@@ -74,8 +74,9 @@ def test_account_snapshot_failure_is_not_silently_reported_as_empty(monkeypatch)
     client = SimpleNamespace(get_positions=lambda **kw: None, get_orders=lambda **kw: [])
     monkeypatch.setattr(snapshots, "create_client", lambda *args, **kw: client)
     errors = []
-    _, positions, _ = snapshots._fetch_equity_broker_snapshot({"exchange_id": "tiger"}, errors)
+    _, positions, _, account = snapshots._fetch_equity_broker_snapshot({"exchange_id": "tiger"}, errors)
     assert positions == []
+    assert account is None
     assert errors == ["brokerAccounts.snapshotPositionsFailed"]
 
 
@@ -99,6 +100,55 @@ def test_fallback_history_includes_partial_and_cancelled_fills_without_unfilled_
 def test_invalid_broker_snapshot_never_means_flat(rows):
     with pytest.raises((ValueError, TypeError)):
         broker_position_maps(rows)
+
+
+def _snapshot_client(captured, monkeypatch):
+    from app.services.live_trading import account_snapshot as snapshots
+
+    client = SimpleNamespace(
+        get_positions=lambda **kw: [],
+        get_open_orders=lambda **kw: [],
+        get_account_summary=lambda: {"summary": {}},
+        disconnect=lambda: None,
+    )
+
+    def create_client(config, **kw):
+        captured.update(config)
+        return client
+
+    monkeypatch.setattr(
+        snapshots, "resolve_exchange_config",
+        lambda cfg, **kw: {"exchange_id": "ibkr", "ibkr_client_id": 9},
+    )
+    monkeypatch.setattr(snapshots, "create_client", create_client)
+    return snapshots
+
+
+def test_ibkr_snapshot_uses_a_dedicated_client_id(monkeypatch):
+    captured = {}
+    snapshots = _snapshot_client(captured, monkeypatch)
+    monkeypatch.delenv("IBKR_SNAPSHOT_CLIENT_ID", raising=False)
+
+    snapshots.fetch_account_snapshot(user_id=7, credential_id=11)
+
+    assert captured["ibkr_client_id"] == 11
+
+
+def test_ibkr_snapshot_client_id_honors_env_override(monkeypatch):
+    captured = {}
+    snapshots = _snapshot_client(captured, monkeypatch)
+    monkeypatch.setenv("IBKR_SNAPSHOT_CLIENT_ID", "23")
+
+    snapshots.fetch_account_snapshot(user_id=7, credential_id=11)
+
+    assert captured["ibkr_client_id"] == 23
+
+
+def test_snapshot_client_config_leaves_other_brokers_untouched():
+    from app.services.live_trading import account_snapshot as snapshots
+
+    config = {"exchange_id": "tiger", "ibkr_client_id": 9}
+    assert snapshots._ibkr_snapshot_client_config(config) == config
 
 
 def test_broker_snapshot_preserves_hk_shares_us_short_and_cost():

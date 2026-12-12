@@ -13,6 +13,7 @@ from app.data_sources.errors import (
     MarketDataUnavailableError,
     classify_market_data_failure,
 )
+from app.data_sources.market_data_context import MarketDataContext
 from app.services.fundamental_data import get_fundamental_data_service
 from app.services.strategy_v2.contract import StrategyV2ContractError
 from app.services.strategy_v2.frequencies import frequency_seconds
@@ -143,6 +144,7 @@ def load_live_frequency_frames(
     end_date: datetime,
     warn: Callable[[str], None] | None = None,
     warning_state: LiveFrameWarningState | None = None,
+    data_context: MarketDataContext | None = None,
 ) -> dict[str, dict[str, pd.DataFrame]]:
     """Load a complete live frame bundle for all declared strategy timeframes."""
     start_dates = {
@@ -150,11 +152,19 @@ def load_live_frequency_frames(
         - timedelta(days=live_history_days(frequency, manifest.warmup_bars, candidates))
         for frequency in manifest.frequencies
     }
+    context_kwargs = (
+        {"data_context": data_context}
+        if data_context is not None
+        and str(getattr(data_context, "provider", "") or "").strip().lower()
+        == "alpaca"
+        else {}
+    )
     bundles, skipped = service.fetch_frequency_frames(
         candidates,
         manifest.frequencies,
         start_dates,
         end_date,
+        **context_kwargs,
     )
     driving_frequency = manifest.driving_frequency
     driving_frames = bundles.get(driving_frequency, {})

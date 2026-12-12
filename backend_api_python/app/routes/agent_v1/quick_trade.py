@@ -19,6 +19,10 @@ import uuid
 from typing import Any
 
 from app.services.kline import KlineService
+from app.services.quick_trade.notional_limits import (
+    check_paper_order_for_tenant,
+    max_order_notional as global_max_order_notional,
+)
 from app.services.settings.capabilities import is_live_trading_enabled
 from app.utils.agent_auth import (
     SCOPE_T, agent_required, current_token, current_user_id,
@@ -147,6 +151,9 @@ def _reserve_live_notional(notional: float) -> tuple[bool, dict]:
         )
         limits = cur.fetchone() or {}
         per_order = float(limits.get("max_order_notional") or 1000)
+        # Deployment-wide ceiling: no token may exceed the global per-order cap.
+        global_cap = global_max_order_notional()
+        per_order = min(per_order, global_cap)
         daily = float(limits.get("max_daily_notional") or 5000)
         if notional > per_order:
             db.rollback()
@@ -192,6 +199,7 @@ def _reserve_live_notional(notional: float) -> tuple[bool, dict]:
         "used_today_before": used,
         "max_order_notional": per_order,
         "max_daily_notional": daily,
+        "global_max_order_notional": global_cap,
     }
 
 
@@ -527,8 +535,38 @@ def place_order():
         )
         return envelope(result, message="live-order")
 
-    fill_price, status, note = _paper_fill_outcome(body, _last_price(market, symbol))
+    last_price = _last_price(market, symbol)
+    reference_price = (
+        float(body.get("limit_price") or 0)
+        if order_type == "limit"
+        else float(last_price or 0)
+    )
+    if reference_price <= 0:
+        return error(
+            400,
+            "A current market price is required to enforce notional limits",
+            http=400,
+        )
+    allowed, limit_state = check_paper_order_for_tenant(
+        user_id=current_user_id(),
+        market=market,
+        symbol=symbol,
+        side=side,
+        qty=qty_f,
+        price=reference_price,
+        price_lookup=_last_price,
+    )
+    if not allowed:
+        return error(
+            403,
+            "Agent trading notional limit exceeded",
+            details=limit_state,
+            http=403,
+        )
+
+    fill_price, status, note = _paper_fill_outcome(body, last_price)
     result = _record_paper_order(body=body, fill_price=fill_price, status=status, note=note)
+    result["notional_policy"] = limit_state
     record_completed_job(
         user_id=current_user_id(),
         agent_token_id=int(current_token().get("id") or 0),

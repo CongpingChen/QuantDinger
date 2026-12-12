@@ -10,7 +10,7 @@ from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 from app.openapi.schemas.high_risk import BillingOrderRequestSchema
 
-from app.utils.auth import login_required, admin_required
+from app.utils.auth import login_required, admin_required, get_actual_user_id
 from app.utils.logger import get_logger
 from app.services.billing_service import get_billing_service
 from app.services.usdt_payment_service import get_usdt_payment_service
@@ -263,7 +263,7 @@ def admin_referral_withdrawals():
 def admin_review_referral_withdrawal(withdrawal_id: int):
     ok, msg, out = get_referral_reward_service().review_withdrawal(
         withdrawal_id,
-        int(g.user_id),
+        int(get_actual_user_id()),
         request.get_json(silent=True) or {},
     )
     return (jsonify({"code": 1, "msg": "success", "data": out}) if ok else

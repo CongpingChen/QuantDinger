@@ -6,7 +6,7 @@ import os
 import threading
 import time
 from typing import Dict, List, Any, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import yfinance as yf
 import pandas as pd
@@ -681,11 +681,29 @@ class USStockDataSource(BaseDataSource):
         end_date: datetime,
         limit: int,
     ) -> List[Dict[str, Any]]:
+        # Nasdaq's public API classifies ETFs (SPY/QQQ) under assetclass=etf;
+        # querying only `stocks` returns an empty trades table for them.
+        for assetclass in ("stocks", "etf"):
+            bars = self._fetch_nasdaq_historical_assetclass(
+                symbol, start_date, end_date, limit, assetclass,
+            )
+            if bars:
+                return bars
+        return []
+
+    def _fetch_nasdaq_historical_assetclass(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+        limit: int,
+        assetclass: str,
+    ) -> List[Dict[str, Any]]:
         try:
             resp = requests.get(
                 f"https://api.nasdaq.com/api/quote/{self._nasdaq_symbol(symbol)}/historical",
                 params={
-                    "assetclass": "stocks",
+                    "assetclass": assetclass,
                     "fromdate": start_date.strftime("%Y-%m-%d"),
                     "todate": end_date.strftime("%Y-%m-%d"),
                     "limit": max(int(limit or 100), 100),
@@ -699,7 +717,12 @@ class USStockDataSource(BaseDataSource):
             bars: List[Dict[str, Any]] = []
             for row in rows:
                 try:
-                    dt = datetime.strptime(str(row.get("date")), "%m/%d/%Y")
+                    # Nasdaq reports a calendar trading date with no timezone.
+                    # Parse it as UTC so a container in Asia/Shanghai does not
+                    # shift the bar onto the previous day.
+                    dt = datetime.strptime(str(row.get("date")), "%m/%d/%Y").replace(
+                        tzinfo=timezone.utc
+                    )
                     open_price = self._parse_nasdaq_number(row.get("open"))
                     high = self._parse_nasdaq_number(row.get("high"))
                     low = self._parse_nasdaq_number(row.get("low"))
@@ -720,7 +743,7 @@ class USStockDataSource(BaseDataSource):
             bars.sort(key=lambda x: x["time"])
             return bars[-limit:] if limit and len(bars) > limit else bars
         except Exception as e:
-            logger.debug(f"Nasdaq historical failed for {symbol}: {e}")
+            logger.debug(f"Nasdaq historical ({assetclass}) failed for {symbol}: {e}")
             return []
 
     def _fetch_yahoo_chart_quote(self, symbol: str) -> Optional[Dict[str, Any]]:

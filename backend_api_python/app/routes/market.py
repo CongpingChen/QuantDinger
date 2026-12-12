@@ -28,7 +28,13 @@ from app.services.market.watchlist import (
     remove_watchlist_item,
     validate_watchlist_pair,
 )
+from app.data_sources.market_data_context import MarketDataContextError
 from app.services.market_context import default_crypto_exchange_id
+from app.services.market_data_health import get_market_data_health
+from app.services.market_data_settings import (
+    get_user_market_data_setting,
+    save_user_market_data_setting,
+)
 from app.utils.request_guard import RequestGuardError, cache_key, guarded_cached
 from app.utils.market_visibility import filter_market_items
 
@@ -417,6 +423,65 @@ def get_price():
             'msg': f'Failed: {str(e)}',
             'data': None
         }), 500
+
+
+@market_blp.route('/data-source', methods=['GET'])
+@login_required
+def get_market_data_source():
+    """Return the current user's default strategy market-data provider."""
+    setting = get_user_market_data_setting(int(g.user_id), 'USStock')
+    return jsonify({
+        'code': 1,
+        'msg': 'success',
+        'data': setting or {
+            'market': 'USStock',
+            'provider': 'system',
+            'credentialId': 0,
+            'feed': 'iex',
+            'adjustment': 'raw',
+            'acknowledgeIexDataQuality': False,
+        },
+    })
+
+
+@market_blp.route('/data-source', methods=['PUT'])
+@login_required
+def update_market_data_source():
+    """Save the current user's default strategy market-data provider."""
+    body = request.get_json(silent=True) or {}
+    try:
+        setting = save_user_market_data_setting(
+            int(g.user_id),
+            market='USStock',
+            provider=str(body.get('provider') or 'system'),
+            credential_id=int(body.get('credentialId') or 0),
+            feed=str(body.get('feed') or 'iex'),
+            accept_iex_data_quality=bool(
+                body.get('acknowledgeIexDataQuality')
+            ),
+            adjustment=str(body.get('adjustment') or 'raw'),
+        )
+    except MarketDataContextError as exc:
+        return jsonify({'code': 0, 'msg': exc.code, 'data': None}), 400
+    except Exception as exc:
+        logger.error("Failed to save market-data source: %s", type(exc).__name__)
+        return jsonify({
+            'code': 0,
+            'msg': 'marketData.settingsSaveFailed',
+            'data': None,
+        }), 500
+    return jsonify({'code': 1, 'msg': 'success', 'data': setting})
+
+
+@market_blp.route('/data-source/health', methods=['GET'])
+@login_required
+def get_market_data_source_health():
+    """Return in-process provider counters; no credentials are exposed."""
+    return jsonify({
+        'code': 1,
+        'msg': 'success',
+        'data': get_market_data_health().snapshot(),
+    })
 
 
 # openapi-compat: legacy import name

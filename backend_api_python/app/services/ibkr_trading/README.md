@@ -33,8 +33,16 @@ Interactive Brokers allows **one API connection per `clientId`**. If two program
 
 - `POST /api/ibkr/connect` (admin UI test) defaults to **clientId=1**.
 - Strategy / live-order clients use **`ibkr_client_id` from credentials** (default **7** when omitted) or env **`IBKR_ORDER_CLIENT_ID`** (default `7`).
+- The execution/commission stream uses **`IBKR_STREAM_CLIENT_ID`** (default `8`).
+- Position sync uses **`IBKR_POSITION_SYNC_CLIENT_ID`** (default `10`).
+- H5/Web account snapshots use **`IBKR_SNAPSHOT_CLIENT_ID`** (default `11`). Snapshots are
+  read-only and short-lived; a dedicated id prevents an H5 refresh from evicting the
+  order worker (and vice versa), which otherwise returns an empty account with
+  `brokerAccounts.snapshotConnectionFailed`.
 
-Keep manual testing on **1** and automation on **7** (or any other unused id). If you still see drops on Windows, ensure `ib_insync` runs with asyncio patched (QuantDinger calls `util.patchAsyncio()` at app startup).
+Keep manual testing on **1**, automation on **7**, and every read-only helper on its
+own id. If you still see drops on Windows, ensure `ib_insync` runs with asyncio patched
+(QuantDinger calls `util.patchAsyncio()` at app startup).
 
 ## API Endpoints
 

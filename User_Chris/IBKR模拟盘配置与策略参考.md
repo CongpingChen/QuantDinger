@@ -1,8 +1,8 @@
 # IBKR 模拟盘配置与策略参考
 
-> 最后更新：2026-12-04
-> 适用环境：本机 macOS + Docker Desktop + IB Gateway 10.53
-> 账户：`<IBKR_PAPER_ACCOUNT>`（Paper / 模拟盘）
+> 最后更新：2026-12-05
+> 适用环境：本机 macOS + Docker Desktop + IB Gateway 10.53（原参考）；Windows 11 + Docker Desktop（当前实例，见[第 11 节](#11-windows-本机实例2026-12-05)）
+> 账户：`<IBKR_PAPER_ACCOUNT>`（Paper / 模拟盘；Windows 实例为 `DUR358324`）
 > 当前策略：`SPY 20-Day MA (Paper)`（id=1，running）
 
 ---
@@ -19,6 +19,7 @@
 8. [故障排查速查表](#8-故障排查速查表)
 9. [限制与待办](#9-限制与待办)
 10. [文件索引](#10-文件索引)
+11. [Windows 本机实例（2026-12-05）](#11-windows-本机实例2026-12-05)
 
 ---
 
@@ -648,6 +649,137 @@ docker logs --tail 100 quantdinger-backend
 | 凭据接口 | `backend_api_python/app/routes/credentials.py` |
 | 策略开发指南 | `docs/trading/STRATEGY_DEV_GUIDE.md` |
 | 实盘安全说明 | `docs/trading/LIVE_TRADING_SAFETY.md` |
+
+---
+
+## 11. Windows 本机实例（2026-12-05）
+
+> 本节记录 Windows 11 + Docker Desktop 上的实际落地状态，与前面的 macOS 参考并存。
+> 仓库路径：`e:\Quant\TriUnity_Quant_Codex\QuantDinger`。
+
+### 11.1 环境与账户
+
+| 项 | 值 |
+|---|---|
+| 宿主机 | Windows 11 Pro for Workstations |
+| Shell / Docker | Git Bash + Docker Desktop |
+| IB Gateway | 宿主机运行，监听 `4002` |
+| 容器访问 | `host.docker.internal:4002` ✅ |
+| 模拟账户 | `DUR358324`（NetLiquidation ≈ $1,001,674） |
+| 仓库路径 | `e:\Quant\TriUnity_Quant_Codex\QuantDinger` |
+| 构建区域 | `.env` 中 `BUILD_REGION=cn`（直连 PyPI 会 TLS 重置） |
+
+### 11.2 已写入的凭据与策略
+
+| 对象 | 值 |
+|---|---|
+| 凭据 id | `1` |
+| 名称 | `IBKR Paper Gateway` |
+| exchange_id | `ibkr` |
+| ibkr_host | `host.docker.internal` |
+| ibkr_port | `4002` |
+| ibkr_client_id | `9` |
+| ibkr_account | `DUR358324` |
+| 源码 id / 版本 | `1` / `1` |
+| 策略 id | `1` |
+| 策略名 | `SPY 20-Day MA (Paper)` |
+| 状态 | running |
+| 执行模式 | live → IBKR 模拟盘 |
+| 初始资金 | `$10,000` |
+| 参数 | `period=20`，`target_pct=0.95` |
+
+启动后日志：
+
+```
+Strategy runtime ready: instruments=1, timeframe=1d, mode=live, trigger=runtime_poll
+Equity strategy execution paused (equity_market_closed); protection and signals will be re-evaluated during regular trading hours.
+```
+
+当前信号（2026-12-04 收盘）：SPY `728.08` < SMA20 `734.08`，目标仓位为 0，启动不会下单。
+
+### 11.3 clientId 分配（Windows 实例）
+
+| clientId | 归属 | 来源 |
+|---|---|---|
+| 1 | 页面手动连接 | `/api/ibkr/connect` 默认 |
+| 7 | 凭据未指定 ID 时兜底 | `IBKR_ORDER_CLIENT_ID` |
+| 8 | 执行流 supervisor | `IBKR_STREAM_CLIENT_ID` |
+| 9 | 策略业务主会话 | 凭据 id=1 |
+| 10 | 持仓同步 | `IBKR_POSITION_SYNC_CLIENT_ID`（本实例已修复） |
+
+### 11.4 本实例补的代码修复
+
+本仓库基线缺少第 7 节的部分修复，已补齐：
+
+1. **持仓同步独立 clientId + 每轮断连**
+   `backend_api_python/app/services/pending_order_position_sync.py`
+   - 持仓同步改用 clientId `10`（`IBKR_POSITION_SYNC_CLIENT_ID`，默认 10）；
+   - 每个策略每轮结束在 `finally` 中 `disconnect()`。
+
+2. **下单与成交同步断连**
+   `backend_api_python/app/services/pending_order_worker.py`
+   - IBKR 下单执行后断开；
+   - 成交/费用同步结束时断开。
+
+3. **SPY 数据回退与日期**
+   `backend_api_python/app/data_sources/us_stock.py`
+   - Nasdaq 历史数据增加 `assetclass=stocks → etf` 回退（SPY/QQQ）；
+   - Nasdaq 日期固定按 UTC 解析，避免容器时区把 K 线推到前一天。
+
+4. **小数股取整**
+   本仓库已由策略运行时 `_round_to_lot`（美股 `lot_size=1.0`）向下取整，无需额外移植 `_normalize_stock_quantity`。
+
+5. **IBKR 延迟报价回退**
+   `backend_api_python/app/services/ibkr_trading/client.py`
+   - 未订阅实时行情时，`get_quote()` 先按实时请求；若返回为空（IBKR 用 `NaN` 表示缺失），自动切换 `reqMarketDataType(3)` 重试一次，返回延迟报价；
+   - 修复后 SPY/AAPL/MSFT/TSLA/QQQ 均可取到延迟 `last/close/high/low/volume`，与 QuantDinger 数据源一致。
+
+实测结果：
+
+- 修复前同 clientId 第二次连接报 `Error 326 clientId already in use`；
+- 修复后 clientId 9/10 可共存，`disconnect()` 后立即可重连；
+- worker 日志可见 clientId=10 连接后约 1 秒内 `IBKR disconnected`；
+- 相关后端测试 172 个通过（IBKR 订单状态、挂单同步、持仓同步、行情新鲜度、策略行情）；
+- Nasdaq 回退可直接取到 SPY 日线，2026-12-04 收盘 `728.08` 与 Yahoo 一致。
+
+> 代码改动尚未提交。后端源码是烤进镜像的，改动需重建后生效：
+> `docker compose build backend && docker compose up -d`。
+
+### 11.5 Windows 下的验证命令
+
+```bash
+# 宿主端口（PowerShell，Git Bash 下 nc 不一定可用）
+powershell -NoProfile -Command "Test-NetConnection -ComputerName 127.0.0.1 -Port 4002 -InformationLevel Quiet"
+
+# 容器到 Gateway
+docker exec quantdinger-backend python -c "
+import socket
+s = socket.create_connection(('host.docker.internal', 4002), timeout=5)
+print('container -> 4002 OK'); s.close()"
+
+# 读取账户（只读探测）
+docker exec quantdinger-backend python -c "
+from ib_insync import IB
+ib = IB()
+ib.connect('host.docker.internal', 4002, clientId=99, readonly=True, timeout=10)
+print('accounts:', ib.managedAccounts())
+print(ib.accountSummary('NetLiquidation'))
+ib.disconnect()"
+
+# 后端 / 前端健康
+curl -s -o /dev/null -w "backend=%{http_code}\n" http://127.0.0.1:5000/api/health
+curl -s -o /dev/null -w "frontend=%{http_code}\n" http://127.0.0.1:8888/
+```
+
+> Git Bash 会把 `docker exec ... /app/...` 里的绝对路径转换成 Windows 路径；需要容器内绝对路径时加 `MSYS_NO_PATHCONV=1`。
+
+### 11.6 Windows 实例限制
+
+- `FINNHUB_API_KEY` 为空；填入免费 key 后报价会自动优先走 Finnhub。
+- IBKR 实时行情未订阅；休市时段报价可能为空，策略信号不依赖 IBKR 行情。
+- 本机 Yahoo 目前可用；Nasdaq ETF 回退已补，SPY 具备双数据通道。
+- 仍为单个日线标的；多标的或日内策略需另建源码并重新回测/部署。
+- 策略进程与 Gateway 都在本机，需保持本机不休眠。
 
 ---
 

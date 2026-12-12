@@ -281,8 +281,16 @@ def _verify_client_token_version(
 
 
 def get_current_user_id() -> int:
-    """Get current user ID from flask.g context"""
+    """Effective data subject (workspace owner when the caller is a member)."""
     return getattr(g, 'user_id', None)
+
+
+def get_actual_user_id() -> int:
+    """Real logged-in identity (falls back to g.user_id for legacy contexts)."""
+    actual = getattr(g, 'actual_user_id', None)
+    if actual is None:
+        actual = getattr(g, 'user_id', None)
+    return actual
 
 
 def get_current_user_role() -> str:
@@ -320,10 +328,29 @@ def login_required(f):
             return jsonify({'code': 401, 'msg': 'Token invalid or expired', 'data': None}), 401
 
         # Store only database-backed identity and authorization state in g.
+        # The JWT keeps the real login identity; workspace members resolve to
+        # their workspace owner for data access.
+        try:
+            actual_user_id = int(payload.get('user_id'))
+        except (TypeError, ValueError):
+            return jsonify({'code': 401, 'msg': 'Token invalid or expired', 'data': None}), 401
+
+        owner_user_id = actual_user_id
+        try:
+            from app.services.workspace import tenant_owner_id
+            owner_user_id = int(tenant_owner_id(actual_user_id) or actual_user_id)
+        except Exception:
+            logger.warning(
+                "workspace owner resolution failed for user %s; using own id",
+                actual_user_id,
+            )
+            owner_user_id = actual_user_id
+
         g.user = payload.get('_verified_username')
-        g.user_id = payload.get('user_id')
+        g.actual_user_id = actual_user_id
+        g.user_id = owner_user_id
         g.user_role = verified_role
-        
+
         return f(*args, **kwargs)
         
     return decorated

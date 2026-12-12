@@ -52,7 +52,7 @@ Never place an agent token in prompts, logs, screenshots, source control, or MCP
 | `runtime_overview`, `stop_strategy` | R/T | Runtime inspection and confirmed stop |
 | Broker account, strategy position/trade, and quick-trade observation tools | R | Secret-free execution observations |
 | Signal-alert tools | N | Notification task lifecycle and confirmed delivery evaluation |
-| `place_quick_order` | T | Confirmed order with token notional caps |
+| `place_quick_order` | T | Confirmed order with token and deployment-wide notional caps |
 | `list_portfolio_positions`, `list_paper_orders` | R | Portfolio and paper-order reads |
 | `emergency_stop_trading`, `cancel_open_paper_orders` | T | Emergency cancellation and T-token revocation |
 

@@ -24,7 +24,7 @@ from app.services.auth_session import (
     normalize_client_type,
     touch_last_login,
 )
-from app.utils.auth import login_required, authenticate_legacy
+from app.utils.auth import login_required, authenticate_legacy, get_actual_user_id
 from app.utils.logger import get_logger
 from app.utils.language import detect_request_language
 
@@ -966,17 +966,17 @@ def change_password(data):
     """
     ip_address = _get_client_ip()
     user_agent = _get_user_agent()
-    user_id = g.user_id
-    
+    user_id = get_actual_user_id() or getattr(g, 'user_id', None)
+
     try:
         from app.services.security_service import get_security_service
         from app.services.email_service import get_email_service
         from app.services.user_service import get_user_service
-        
+
         security = get_security_service()
         email_service = get_email_service()
         user_service = get_user_service()
-        
+
         code = data.get('code', '').strip()
         new_password = data.get('new_password', '')
         
@@ -1228,7 +1228,7 @@ def logout():
 def get_user_info():
     """Get current user info."""
     try:
-        user_id = getattr(g, 'user_id', 1)
+        user_id = get_actual_user_id() or getattr(g, 'user_id', 1)
         username = getattr(g, 'user', Config.ADMIN_USER)
         role = getattr(g, 'user_role', 'admin')
         

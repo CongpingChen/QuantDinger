@@ -119,6 +119,23 @@ logger = get_logger(__name__)
 ALPACA_FILL_DELTA_EPSILON = 1e-8
 
 
+def _disconnect_quietly(client) -> None:
+    """Release a broker session without letting cleanup mask the order result.
+
+    IBKR only allows one TCP session per clientId; a leaked instance makes the
+    next call fail with error 326 (`clientId already in use`).
+    """
+    if client is None:
+        return
+    disconnect = getattr(client, "disconnect", None)
+    if not callable(disconnect):
+        return
+    try:
+        disconnect()
+    except Exception:
+        logger.debug("broker client disconnect failed", exc_info=True)
+
+
 _serialized_live_dispatch = lambda func: serialized_live_dispatch(func, strategy_loader=lambda strategy_id: load_strategy_configs(strategy_id))
 
 
@@ -834,6 +851,7 @@ class PendingOrderWorker(
             sc.get("exchange_config") or {},
             user_id=int(sc.get("user_id") or row.get("user_id") or 1),
         )
+        client = None
         try:
             exchange_config = bind_instrument_product_contract(
                 exchange_config, sc.get("trading_config") if isinstance(sc.get("trading_config"), dict) else {}, symbol=symbol,
@@ -901,6 +919,7 @@ class PendingOrderWorker(
                 avg_price=float(row.get("avg_price") or 0.0),
                 exchange_response_json=json.dumps({"error": str(exc)}, ensure_ascii=False),
             )
+            _disconnect_quietly(client)
             return
 
         cumulative_filled = max(0.0, float(cumulative_filled or 0.0))
@@ -1088,6 +1107,8 @@ class PendingOrderWorker(
                 "info",
                 f"Exchange fee reconciled: {symbol} rows={fee_backfilled}",
             )
+
+        _disconnect_quietly(client)
 
     @staticmethod
     def _protection_client_order_id(order_id: int, cumulative_filled: float) -> str:
@@ -1741,23 +1762,26 @@ class PendingOrderWorker(
             broker_client_oid = make_client_order_id(
                 exchange_id="ibkr", strategy_id=strategy_id, order_id=order_id,
             )
-            # Execute IBKR order (separate flow for stocks)
-            self._execute_ibkr_order(
-                order_id=order_id,
-                order_row=order_row,
-                payload=payload,
-                client=client,
-                strategy_id=strategy_id,
-                exchange_config=exchange_config,
-                client_order_id=broker_client_oid,
-                market_category=market_category,
-                prepare_submission=self._broker_submission_preparer(
-                    order_id=order_id, exchange_id="ibkr", market_type=market_type,
+            try:
+                # Execute IBKR order (separate flow for stocks)
+                self._execute_ibkr_order(
+                    order_id=order_id,
+                    order_row=order_row,
+                    payload=payload,
+                    client=client,
+                    strategy_id=strategy_id,
+                    exchange_config=exchange_config,
                     client_order_id=broker_client_oid,
-                ),
-                _notify_live_best_effort=_notify_live_best_effort,
-                _console_print=_console_print,
-            )
+                    market_category=market_category,
+                    prepare_submission=self._broker_submission_preparer(
+                        order_id=order_id, exchange_id="ibkr", market_type=market_type,
+                        client_order_id=broker_client_oid,
+                    ),
+                    _notify_live_best_effort=_notify_live_best_effort,
+                    _console_print=_console_print,
+                )
+            finally:
+                _disconnect_quietly(client)
             return
 
         global AlpacaClient

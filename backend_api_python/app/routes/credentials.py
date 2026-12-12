@@ -140,6 +140,59 @@ def list_credentials():
         return jsonify({'code': 0, 'msg': 'brokerAccounts.accountLoadFailed', 'data': {'items': []}}), 500
 
 
+@credentials_blp.route('/get', methods=['GET'])
+@login_required
+def get_credential():
+    """Return one credential's safe metadata (secrets are never returned)."""
+    try:
+        user_id = g.user_id
+        credential_id = request.args.get('id', type=int)
+        if not credential_id:
+            return jsonify({'code': 0, 'msg': 'Missing id', 'data': None}), 400
+
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                SELECT id, user_id, name, exchange_id, api_key_hint, encrypted_config,
+                       created_at, updated_at
+                FROM qd_exchange_credentials
+                WHERE id = %s AND user_id = %s
+                """,
+                (int(credential_id), user_id),
+            )
+            row = cur.fetchone()
+            cur.close()
+
+        if not row:
+            return jsonify({'code': 0, 'msg': 'Credential not found', 'data': None}), 404
+
+        item = dict(row or {})
+        exchange_id = str(item.get('exchange_id') or '').strip().lower()
+        item['enable_demo_trading'] = False
+        item['environment'] = 'live'
+        item['market_scope'] = 'both'
+        try:
+            plain = decrypt_credential_blob(item.get('encrypted_config'))
+            cfg = json.loads(plain) if plain else {}
+            cfg = cfg if isinstance(cfg, dict) else {}
+            item['enable_demo_trading'] = exchange_demo_mode_enabled(cfg)
+            item['environment'] = exchange_trading_environment(cfg, item.get('exchange_id'))
+            item['market_scope'] = exchange_market_scope(cfg)
+            if exchange_id == 'ibkr':
+                item['ibkr_host'] = str(cfg.get('ibkr_host') or '')
+                item['ibkr_port'] = int(cfg.get('ibkr_port') or 0) or None
+                item['ibkr_account'] = str(cfg.get('ibkr_account') or '')
+                item['ibkr_client_id'] = int(cfg.get('ibkr_client_id') or 0) or None
+        except Exception:
+            item['enable_demo_trading'] = False
+        item.pop('encrypted_config', None)
+        return jsonify({'code': 1, 'msg': 'success', 'data': item})
+    except Exception as e:
+        logger.error("get_credential failed (%s)", type(e).__name__)
+        return jsonify({'code': 0, 'msg': 'brokerAccounts.accountLoadFailed', 'data': None}), 500
+
+
 CRYPTO_EXCHANGES = sorted(supported_crypto_exchange_ids(include_aliases=True))
 
 

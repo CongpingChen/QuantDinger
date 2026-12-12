@@ -22,7 +22,7 @@ from app.services.agent_token_service import (
     list_agent_tokens,
     revoke_agent_token,
 )
-from app.utils.auth import admin_required, get_current_user_id, login_required
+from app.utils.auth import admin_required, get_actual_user_id, login_required
 from flask import request
 
 from . import agent_v1_bp
@@ -41,7 +41,7 @@ def issue_token():
     if err:
         return err
 
-    user_id = int(get_current_user_id() or 1)
+    user_id = int(get_actual_user_id() or 1)
     try:
         data = issue_agent_token(user_id, body, allow_c_scope=True)
     except TokenIssueError as exc:
@@ -53,7 +53,7 @@ def issue_token():
 @login_required
 @admin_required
 def list_tokens():
-    user_id = int(get_current_user_id() or 1)
+    user_id = int(get_actual_user_id() or 1)
     return envelope(list_agent_tokens(user_id))
 
 
@@ -61,7 +61,7 @@ def list_tokens():
 @login_required
 @admin_required
 def revoke_token(token_id: int):
-    user_id = int(get_current_user_id() or 1)
+    user_id = int(get_actual_user_id() or 1)
     if not revoke_agent_token(user_id, token_id):
         return error(404, "Token not found", http=404)
     return envelope({"id": token_id, "status": "revoked"})
@@ -71,7 +71,7 @@ def revoke_token(token_id: int):
 @login_required
 @admin_required
 def list_audit():
-    user_id = int(get_current_user_id() or 1)
+    user_id = int(get_actual_user_id() or 1)
     try:
         limit = max(1, min(int(request.args.get("limit") or 100), 500))
     except Exception:

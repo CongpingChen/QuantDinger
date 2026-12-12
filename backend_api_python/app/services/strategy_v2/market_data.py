@@ -12,12 +12,17 @@ from typing import Optional
 
 import pandas as pd
 
-from app.data_sources import DataSourceFactory
+from app.data_sources import DataSourceFactory  # noqa: F401 - test seam for existing suites
 from app.data_sources.errors import (
     MarketDataUnavailableError,
     classify_market_data_failure,
 )
+from app.data_sources.market_data_context import (
+    MarketDataContext,
+    normalize_context,
+)
 from app.services.backtest_cache import KlineCache
+from app.services.market_data_provider_router import MarketDataProviderRouter
 from app.services.market_schedule import equity_data_market, equity_bar_session_date
 from app.utils.logger import get_logger
 
@@ -177,7 +182,9 @@ def _load_strategy_frame_uncached(
     instrument_id: Optional[str] = None,
     api_family: Optional[str] = None,
     required_warmup_bars: int = 0,
+    data_context: Optional[MarketDataContext] = None,
 ) -> pd.DataFrame:
+    context = normalize_context(data_context)
     product = _resolve_catalog_product(
         market,
         symbol,
@@ -213,6 +220,7 @@ def _load_strategy_frame_uncached(
         start_utc.isoformat(),
         end_utc.isoformat(),
         str(required_warmup_bars),
+        context.cache_suffix(),
     ))
     requested_start = pd.Timestamp(start_utc).tz_localize(None)
     requested_end = pd.Timestamp(end_utc).tz_localize(None)
@@ -295,6 +303,7 @@ def _load_strategy_frame_uncached(
         else:
             rows = None
         kwargs = {
+            "context": context,
             "market": effective_market,
             "symbol": effective_symbol,
             "timeframe": provider_timeframe,
@@ -308,11 +317,11 @@ def _load_strategy_frame_uncached(
         if rows is not None:
             pass
         elif (required_warmup_bars and effective_market in {"USStock", "HKStock"}) or (effective_market == market and str(exchange_id or "").strip()):
-            rows, failure = DataSourceFactory.get_kline_with_diagnostics(**kwargs)
+            rows, failure = MarketDataProviderRouter.get_kline_with_diagnostics(**kwargs)
             if not rows and failure is not None:
                 raise MarketDataUnavailableError(failure)
         else:
-            rows = DataSourceFactory.get_kline(**kwargs)
+            rows = MarketDataProviderRouter.get_kline(**kwargs)
     except MarketDataUnavailableError:
         raise
     except Exception as exc:
@@ -438,6 +447,7 @@ def _shared_frame_key(
     exchange_id: Optional[str],
     instrument_id: Optional[str] = None,
     api_family: Optional[str] = None,
+    data_context: Optional[MarketDataContext] = None,
 ) -> str:
     """Return the process-wide identity for one canonical candle stream."""
     return ":".join((
@@ -448,6 +458,7 @@ def _shared_frame_key(
         str(instrument_id or "").strip(),
         str(api_family or "").strip().lower(),
         str(timeframe or "1d").strip().lower(),
+        normalize_context(data_context).cache_suffix(),
     ))
 
 
@@ -637,6 +648,7 @@ def load_strategy_frame(
     instrument_id: Optional[str] = None,
     api_family: Optional[str] = None,
     required_warmup_bars: int = 0,
+    data_context: Optional[MarketDataContext] = None,
 ) -> pd.DataFrame:
     """Load candles through a process-wide, incremental singleflight cache.
 
@@ -645,6 +657,7 @@ def load_strategy_frame(
     edges. The per-stream lock makes concurrent warmups and increments collapse
     into one upstream request.
     """
+    data_context = normalize_context(data_context)
     start_utc = _normalize_utc_datetime(start_date)
     end_utc = _normalize_utc_datetime(end_date)
     normalized_timeframe = str(timeframe or "1d").strip().lower()
@@ -690,6 +703,7 @@ def load_strategy_frame(
         exchange_id,
         instrument_id,
         api_family,
+        data_context,
     )
     if required_warmup_bars:
         key += f":warmup:{required_warmup_bars}"
@@ -768,6 +782,7 @@ def load_strategy_frame(
                         exchange_id=exchange_id,
                         instrument_id=instrument_id,
                         api_family=api_family,
+                        data_context=data_context,
                         **({"required_warmup_bars": required_warmup_bars} if required_warmup_bars else {}),
                     )
                     last_failure = None

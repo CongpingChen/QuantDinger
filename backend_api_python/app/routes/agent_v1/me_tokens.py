@@ -22,7 +22,7 @@ from app.services.agent_token_service import (
     revoke_agent_token,
 )
 from app.utils.auth import (
-    get_current_user_id,
+    get_actual_user_id,
     get_current_user_role,
     login_required,
 )
@@ -48,7 +48,7 @@ def issue_my_token():
     body, err = get_json_or_400()
     if err:
         return err
-    user_id = int(get_current_user_id() or 0)
+    user_id = int(get_actual_user_id() or 0)
     if not user_id:
         return error(401, "Authentication required", http=401)
     try:
@@ -66,7 +66,7 @@ def issue_my_token():
 @agent_v1_bp.route("/me/tokens", methods=["GET"])
 @login_required
 def list_my_tokens():
-    user_id = int(get_current_user_id() or 0)
+    user_id = int(get_actual_user_id() or 0)
     if not user_id:
         return error(401, "Authentication required", http=401)
     return envelope(list_agent_tokens(user_id))
@@ -75,7 +75,7 @@ def list_my_tokens():
 @agent_v1_bp.route("/me/tokens/<int:token_id>", methods=["DELETE"])
 @login_required
 def revoke_my_token(token_id: int):
-    user_id = int(get_current_user_id() or 0)
+    user_id = int(get_actual_user_id() or 0)
     if not user_id:
         return error(401, "Authentication required", http=401)
     if not revoke_agent_token(user_id, token_id):
@@ -86,7 +86,7 @@ def revoke_my_token(token_id: int):
 @agent_v1_bp.route("/me/audit", methods=["GET"])
 @login_required
 def list_my_audit():
-    user_id = int(get_current_user_id() or 0)
+    user_id = int(get_actual_user_id() or 0)
     if not user_id:
         return error(401, "Authentication required", http=401)
     try:

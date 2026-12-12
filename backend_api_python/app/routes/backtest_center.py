@@ -19,7 +19,10 @@ from app.services.backtest_execution import (
 )
 from app.services.backtest_limits import BacktestRangeLimitError
 from app.services.billing_service import BillingError
-from app.services.backtest_jobs import run_backtest_job
+from app.services.backtest_jobs import (
+    run_backtest_job,
+    validate_backtest_market_data,
+)
 from app.services.script_source import get_script_source_service
 from app.services.strategy_v2 import (
     FactorResearchRepository,
@@ -54,6 +57,13 @@ _PUBLIC_REQUEST_ERROR_KEYS = frozenset({
     "strategyV2.sourceContractRequired",
     "strategyV2.sourceNotFound",
     "strategyV2.strategyNotFound",
+    "marketData.unsupportedProvider",
+    "marketData.credentialRequired",
+    "marketData.credentialUnavailable",
+    "marketData.alpacaSipRequired",
+    "marketData.iexAcknowledgementRequired",
+    "marketData.unsupportedAdjustment",
+    "marketData.invalidContext",
 })
 
 
@@ -123,6 +133,7 @@ def _prepare_run(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
         raise ValueError("strategyV2.leverageNotAllowed")
     if leverage > manifest.max_leverage:
         raise ValueError("strategyV2.leverageExceedsStrategyLimit")
+    market_data = validate_backtest_market_data(payload)
     return {
         "user_id": user_id,
         "code": code,
@@ -140,6 +151,12 @@ def _prepare_run(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
         "instrument_rules_snapshot_id": str(
             payload.get("instrumentRulesSnapshotId") or ""
         ).strip(),
+        "data_provider": market_data["provider"],
+        "data_credential_id": market_data["credential_id"],
+        "data_feed": market_data["feed"],
+        "acknowledge_iex_data_quality": bool(
+            payload.get("acknowledgeIexDataQuality")
+        ),
     }
 
 
@@ -155,6 +172,10 @@ def _job_payload(prepared: dict[str, Any], payload: dict[str, Any]) -> dict[str,
         "leverage": prepared["leverage"],
         "params": prepared["params"],
         "instrumentRulesSnapshotId": prepared["instrument_rules_snapshot_id"],
+        "dataProvider": prepared["data_provider"],
+        "dataCredentialId": prepared["data_credential_id"],
+        "dataFeed": prepared["data_feed"],
+        "acknowledgeIexDataQuality": prepared["acknowledge_iex_data_quality"],
         "persist": bool(payload.get("persist", True)),
         "sourceId": prepared["source_id"],
         "strategyId": prepared["strategy_id"],
