@@ -3160,6 +3160,65 @@ paths:
       - Market
       operationId: getApiMarketPrice
       x-visibility: public
+  /api/market/data-source:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Return the current user's default strategy market-data provider.
+      tags:
+      - Market
+      operationId: getApiMarketDataSource
+      x-visibility: public
+    put:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Save the current user's default strategy market-data provider.
+      tags:
+      - Market
+      operationId: putApiMarketDataSource
+      x-visibility: public
+  /api/market/data-source/health:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Return in-process provider counters; no credentials are exposed.
+      tags:
+      - Market
+      operationId: getApiMarketDataSourceHealth
+      x-visibility: public
   /api/universes:
     get:
       responses:
@@ -6538,6 +6597,26 @@ paths:
       tags:
       - Credentials
       operationId: getApiCredentialsList
+      x-visibility: private
+  /api/credentials/get:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Return one credential's safe metadata (secrets are never returned).
+      tags:
+      - Credentials
+      operationId: getApiCredentialsGet
       x-visibility: private
   /api/credentials/egress-ip:
     get:
