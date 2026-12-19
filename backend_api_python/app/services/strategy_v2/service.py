@@ -75,7 +75,7 @@ def _frame_context_kwargs(
     if context is None:
         return {}
     provider = str(getattr(context, "provider", "") or "").strip().lower()
-    return {"data_context": context} if provider == "alpaca" else {}
+    return {"data_context": context} if provider in {"alpaca", "alpaca_system"} else {}
 
 
 def strategy_universe_symbol_limit(frequency: str) -> int:
@@ -728,7 +728,7 @@ class StrategyV2BacktestService:
             manifest.frequencies,
             fetch_starts,
             end_date,
-            data_context=market_data_context,
+            **_frame_context_kwargs(market_data_context),
         )
         frames = frequency_frames.get(frequency, {})
         equity_failures = [

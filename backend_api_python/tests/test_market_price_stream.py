@@ -338,6 +338,40 @@ def test_shared_prices_do_not_cross_exchange_boundaries(monkeypatch):
     bybit.release()
 
 
+def test_shared_feed_cache_is_isolated_by_owner_key(monkeypatch):
+    monkeypatch.setattr(PublicMarketPriceFeed, "start", lambda self: None)
+    monkeypatch.setattr(PublicMarketPriceFeed, "stop", lambda self, timeout=3.0: None)
+    registry = SharedPublicMarketPriceFeedRegistry()
+    key = "USStock:PSQ"
+    calls = []
+
+    def fallback():
+        calls.append(1)
+        return {key: 28.5}
+
+    first = registry.acquire(
+        exchange_id="alpaca",
+        market_type="spot",
+        instruments=[{"key": key, "symbol": "PSQ"}],
+        rest_fallback=fallback,
+        fallback_ttl_seconds=5.0,
+        owner_key="strategy:9",
+    )
+    second = registry.acquire(
+        exchange_id="alpaca",
+        market_type="spot",
+        instruments=[{"key": key, "symbol": "PSQ"}],
+        rest_fallback=fallback,
+        fallback_ttl_seconds=5.0,
+        owner_key="strategy:10",
+    )
+    assert first.snapshot().prices[key] == 28.5
+    assert second.snapshot().prices[key] == 28.5
+    assert len(calls) == 2
+    first.release()
+    second.release()
+
+
 def test_shared_feed_coalesces_rest_fallback(monkeypatch):
     monkeypatch.setattr(PublicMarketPriceFeed, "start", lambda self: None)
     monkeypatch.setattr(PublicMarketPriceFeed, "stop", lambda self, timeout=3.0: None)

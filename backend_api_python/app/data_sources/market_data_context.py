@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional
 
-PROVIDERS = frozenset({"system", "alpaca"})
+PROVIDERS = frozenset({"system", "alpaca", "alpaca_system"})
 ALPACA_SUPPORTED_FEEDS = frozenset({"iex"})
 ADJUSTMENTS = frozenset({"raw", "split", "dividend", "all"})
 
@@ -34,14 +34,19 @@ class MarketDataContext:
 
     @property
     def is_alpaca(self) -> bool:
-        return self.provider == "alpaca"
+        return self.provider in {"alpaca", "alpaca_system"}
+
+    @property
+    def allows_fallback(self) -> bool:
+        """Alpaca-first with the system (Yahoo/Finnhub) provider as fallback."""
+        return self.provider == "alpaca_system"
 
     def cache_suffix(self) -> str:
         """Return a cache-safe identity segment; never contains secrets."""
         if not self.is_alpaca:
             return "system"
         return (
-            f"alpaca:{int(self.credential_id)}:{self.feed}:{self.adjustment}"
+            f"{self.provider}:{int(self.credential_id)}:{self.feed}:{self.adjustment}"
         )
 
     def public_metadata(self) -> dict[str, Any]:
@@ -55,7 +60,7 @@ class MarketDataContext:
                 "warning": "",
             }
         return {
-            "provider": "alpaca",
+            "provider": "alpaca_system" if self.allows_fallback else "alpaca",
             "feed": self.feed,
             "volumeScope": self.feed,
             # IEX is a single-venue feed and is not consolidated market volume.
@@ -63,6 +68,7 @@ class MarketDataContext:
             "warning": (
                 "Alpaca IEX volume is not consolidated market volume; "
                 "volume-based signals may be materially distorted."
+                + (" Requests fall back to the system provider when Alpaca has no data." if self.allows_fallback else "")
             ),
         }
 
@@ -114,7 +120,7 @@ def normalize_context(
     if adjustment not in ADJUSTMENTS:
         raise MarketDataContextError("marketData.unsupportedAdjustment")
 
-    if provider == "alpaca":
+    if provider in {"alpaca", "alpaca_system"}:
         if feed not in ALPACA_SUPPORTED_FEEDS:
             # Only the IEX feed is available without a SIP subscription.
             raise MarketDataContextError(

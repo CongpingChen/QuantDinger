@@ -35,7 +35,8 @@ from app.services.market_context import (
 from app.services.market_schedule import equity_order_session_error
 from app.services.strategy_runtime.health import record_runtime_heartbeat
 from app.services.strategy_runtime.price_freshness import (
-    filter_execution_prices, daily_signal_wait_reason,
+    filter_execution_prices, filter_exit_prices, daily_signal_wait_reason,
+    execution_price_age_limit,
 )
 from app.services.strategy_runtime.prices import RuntimePrices, acquire_runtime_feed
 from app.services.strategy_runtime.quote_notices import EquityQuoteNotices
@@ -103,13 +104,50 @@ def _market_data_context_kwargs(context) -> dict[str, Any]:
     if context is None:
         return {}
     provider = str(getattr(context, "provider", "") or "").strip().lower()
-    return {"data_context": context} if provider == "alpaca" else {}
+    return {"data_context": context} if provider in {"alpaca", "alpaca_system"} else {}
 
 
 def _runtime_position_key(symbol: object, position_side: object = "") -> str:
     base = str(symbol or "")
     side = str(position_side or "").strip().lower()
     return f"{base}::{side}" if side in {"long", "short"} else base
+
+
+def _intent_is_risk_reducing(intent: object) -> bool:
+    """True when an intent can only shrink exposure.
+
+    Used to gate degraded (partial market data) runtime cycles: strategies may
+    still flatten or reduce positions but must not open new ones on stale data.
+    """
+    kind = str(getattr(intent, "kind", "") or "").strip().lower()
+    try:
+        value = float(getattr(intent, "value", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if kind.startswith("target_"):
+        return abs(value) <= 1e-12
+    if kind in {"quantity", "value"}:
+        return value < 0
+    return False
+
+
+def _is_strategy_data_unavailable(exc: BaseException) -> bool:
+    """True when a strategy cycle failed because the data portal lacked a symbol.
+
+    ``MultiAssetDataPortal`` raises ``strategyV2.dataUnavailable:<symbol>`` when
+    handle_data reads an instrument that was dropped from this cycle's frame
+    bundle (one basket leg with no usable market data).  That is a market-data
+    gap, not a strategy defect, so callers degrade the cycle instead of
+    counting it toward the auto-stop budget.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if "strategyV2.dataUnavailable" in str(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class TradingExecutor:
@@ -1070,7 +1108,8 @@ class TradingExecutor:
                     notification_config=_json_object(strategy.get("notification_config")),
                     **(
                         {"market_data_context": market_data_context}
-                        if getattr(market_data_context, "provider", "") == "alpaca"
+                        if str(getattr(market_data_context, "provider", "") or "").strip().lower()
+                        in {"alpaca", "alpaca_system"}
                         else {}
                     ),
                 )
@@ -1079,6 +1118,7 @@ class TradingExecutor:
             market_price_feed = acquire_runtime_feed(
                 mode=execution_mode, venue=account_exchange, static=static_universe,
                 instruments=candidates, rest_fallback=load_rest_prices,
+                owner_key=f"strategy:{strategy_id}",
             )
             state_store = RuntimeStateStore(
                 strategy_id=strategy_id,
@@ -1269,9 +1309,18 @@ class TradingExecutor:
                             )
                         last_execution_session_error = execution_session_error
                     execution_session_open = not execution_session_error
+                    exit_eligible_prices = active_prices
                     active_prices = filter_execution_prices(
-                        active_prices, equity_quotes,
+                        exit_eligible_prices, equity_quotes,
                         now=risk_timestamp, execution_mode=execution_mode,
+                    )
+                    exit_prices = (
+                        filter_exit_prices(
+                            exit_eligible_prices, equity_quotes,
+                            now=risk_timestamp, execution_mode=execution_mode,
+                        )
+                        if execution_mode == "live"
+                        else active_prices
                     )
                     price_feed_ready = bool(active_prices) or execution_session_error == "equity_market_closed"
                     if equity_quote_monitoring:
@@ -1296,13 +1345,13 @@ class TradingExecutor:
                         stale_price_logged = False
                     if (
                         execution_mode == "live"
-                        and active_prices
+                        and exit_prices
                         and positions
                         and price_clock >= next_position_mark_at
                     ):
                         from app.services.live_trading.records import mark_live_positions
 
-                        mark_live_positions(strategy_id, active_prices)
+                        mark_live_positions(strategy_id, exit_prices)
                         next_position_mark_at = price_clock + position_mark_interval
                     if execution_mode == "signal" and active_prices:
                         from app.services.virtual_trading import reconcile_virtual_tick
@@ -1323,7 +1372,7 @@ class TradingExecutor:
                     for position_key, position in positions.items():
                         symbol_key, separator, suffix = str(position_key).rpartition("::")
                         runtime_symbol = symbol_key if separator and suffix in {"long", "short"} else str(position_key)
-                        position_mark = active_prices.get(runtime_symbol)
+                        position_mark = exit_prices.get(runtime_symbol)
                         if abs(float(position.get("amount") or 0.0)) > 1e-12 and not position_mark:
                             positions_prices_fresh = False
                         equity_positions.append({
@@ -1337,7 +1386,7 @@ class TradingExecutor:
                         strategy_id,
                         initial_capital,
                         current_positions=equity_positions,
-                        current_prices=active_prices,
+                        current_prices=exit_prices,
                         strategy_run_id=run_id,
                     )
                     missing = continuity.prepare(session, positions)
@@ -1351,11 +1400,11 @@ class TradingExecutor:
                         positions,
                         observed_at=risk_timestamp,
                         total_value=current_equity,
-                        available_cash=available_strategy_cash(current_equity, positions, candidates, leverage, active_prices),
+                        available_cash=available_strategy_cash(current_equity, positions, candidates, leverage, exit_prices),
                     )
                     equity_intents, equity_messages, equity_stop_reason = (
                         session.evaluate_equity_risk(timestamp=risk_timestamp)
-                        if execution_session_open and active_prices and positions_prices_fresh
+                        if execution_session_open and positions_prices_fresh
                         else ([], [], "")
                     )
                     if equity_stop_reason:
@@ -1380,7 +1429,7 @@ class TradingExecutor:
                             exchange_config=exchange_config,
                             signal_ts=self._intent_signal_timestamp(intent, risk_timestamp),
                             strategy_run_id=run_id,
-                            current_price_override=active_prices.get(str(intent.symbol)),
+                            current_price_override=exit_prices.get(str(intent.symbol)),
                             direction_mode=direction_mode,
                         )
                         if not submitted and intent.kind in {
@@ -1425,7 +1474,7 @@ class TradingExecutor:
                         last_risk_failure = ""
 
                     protection_intents = [] if equity_stop_reason or not execution_session_open else session.evaluate_protections(
-                        active_prices,
+                        exit_prices,
                         timestamp=risk_timestamp,
                     )
                     for intent in protection_intents:
@@ -1445,7 +1494,7 @@ class TradingExecutor:
                             exchange_config=exchange_config,
                             signal_ts=int(time.time()),
                             strategy_run_id=run_id,
-                            current_price_override=active_prices.get(str(intent.symbol)),
+                            current_price_override=exit_prices.get(str(intent.symbol)),
                             direction_mode=direction_mode,
                         )
                         if not submitted:
@@ -1572,14 +1621,47 @@ class TradingExecutor:
                                     member for member in candidates
                                     if str(member.get("key") or "") in ready_universe_symbols
                                 ]
+                            degraded_signal_cycle = False
                             if not runtime_frames_ready(frequency_frames, signal_members):
-                                waiting_for_bar = True
-                                missing_target = current_bar_token
-                                raise MarketDataUnavailableError(missing_bar_failure(
-                                    frequency_frames, signal_members, primary, frequency,
-                                ))
-                            bar_retry.reset()
-                            signal_data_error = ""
+                                from app.services.strategy_runtime.candle_readiness import (
+                                    frame_is_current,
+                                    split_members_by_readiness,
+                                )
+
+                                missing_bars = [
+                                    f"{member['key']}@{tf}"
+                                    for tf, bundle in frequency_frames.items()
+                                    for member in signal_members
+                                    if not frame_is_current(bundle.get(str(member['key'])), member, tf)
+                                ]
+                                ready_members, incomplete_members = split_members_by_readiness(
+                                    frequency_frames, signal_members,
+                                )
+                                detail = (
+                                    "Incomplete K-line history: latest closed candle is not ready; "
+                                    + ", ".join(missing_bars[:10])
+                                )
+                                if not ready_members:
+                                    waiting_for_bar = True
+                                    missing_target = current_bar_token
+                                    raise MarketDataUnavailableError(missing_bar_failure(
+                                        frequency_frames, signal_members, primary, frequency,
+                                    ))
+                                # A subset of instruments (e.g. an illiquid ETF without
+                                # prints in this 30m window) is not current. Run an
+                                # exit-only cycle so strategies can still flatten
+                                # positions instead of stalling on a single symbol.
+                                degraded_signal_cycle = True
+                                signal_data_error = "marketData.incomplete_market_data"
+                                append_strategy_log(
+                                    strategy_id,
+                                    "warning",
+                                    detail
+                                    + f" | degraded exit-only cycle ({len(incomplete_members)}/{len(signal_members)} instruments incomplete)",
+                                )
+                            if not degraded_signal_cycle:
+                                bar_retry.reset()
+                                signal_data_error = ""
                             daily_members = [
                                 member
                                 for member in candidates
@@ -1600,13 +1682,21 @@ class TradingExecutor:
                                         **_market_data_context_kwargs(market_data_context),
                                     )
                                 daily_price_clock = time.monotonic()
-                                active_prices = prices.update(
+                                daily_exit_eligible_prices = prices.update(
                                     daily_prices, now=daily_price_clock, max_age=price_stale_after,
                                     members=None if static_universe else {item["key"] for item in candidates},
                                 )
                                 active_prices = filter_execution_prices(
-                                    active_prices, equity_quotes,
+                                    daily_exit_eligible_prices, equity_quotes,
                                     now=pd.Timestamp.now(tz="UTC"), execution_mode=execution_mode,
+                                )
+                                exit_prices = (
+                                    filter_exit_prices(
+                                        daily_exit_eligible_prices, equity_quotes,
+                                        now=pd.Timestamp.now(tz="UTC"), execution_mode=execution_mode,
+                                    )
+                                    if execution_mode == "live"
+                                    else active_prices
                                 )
                             latest_frame_timestamp = _latest_frame_timestamp(frames)
                             frame_advanced = bool(
@@ -1656,15 +1746,40 @@ class TradingExecutor:
                                 )
                                 if callable(begin_signal_cycle):
                                     begin_signal_cycle(run_id)
-                                intents, messages, timestamp = session.process(
-                                    frames,
-                                    frequency_frames=frequency_frames,
-                                    schedule_time=schedule_clock,
-                                    universe_members=resolve_universe(
-                                        program.manifest.universe.reference,
-                                        latest_frame_timestamp or pd.Timestamp.now(tz="UTC"),
-                                    ),
-                                )
+                                try:
+                                    intents, messages, timestamp = session.process(
+                                        frames,
+                                        frequency_frames=frequency_frames,
+                                        schedule_time=schedule_clock,
+                                        universe_members=resolve_universe(
+                                            program.manifest.universe.reference,
+                                            latest_frame_timestamp or pd.Timestamp.now(tz="UTC"),
+                                        ),
+                                    )
+                                except Exception as exc:
+                                    if not degraded_signal_cycle:
+                                        raise
+                                    append_strategy_log(
+                                        strategy_id,
+                                        "warning",
+                                        f"Degraded cycle skipped (strategy failure): {type(exc).__name__}: {exc}"[:400],
+                                    )
+                                    intents, messages = [], []
+                                    timestamp = latest_frame_timestamp or pd.Timestamp.now(tz="UTC")
+                                if degraded_signal_cycle:
+                                    before = len(intents)
+                                    intents = [
+                                        intent for intent in intents
+                                        if _intent_is_risk_reducing(intent)
+                                    ]
+                                    dropped = before - len(intents)
+                                    if dropped > 0:
+                                        append_strategy_log(
+                                            strategy_id,
+                                            "warning",
+                                            f"Degraded cycle dropped {dropped} non-exit order intent(s) while "
+                                            "market data is incomplete",
+                                        )
                                 intents = [
                                     intent
                                     for intent in intents
@@ -1674,10 +1789,20 @@ class TradingExecutor:
                                     ) not in protected
                                 ]
                                 if daily_policy:
+                                    def _intent_has_execution_price(intent: Any) -> bool:
+                                        symbol = str(intent.symbol)
+                                        if symbol in active_prices:
+                                            return True
+                                        return _intent_is_risk_reducing(intent) and symbol in exit_prices
+
                                     skipped_intents = [
-                                        intent for intent in intents if str(intent.symbol) not in active_prices
+                                        intent for intent in intents
+                                        if not _intent_has_execution_price(intent)
                                     ]
-                                    intents = [intent for intent in intents if str(intent.symbol) in active_prices]
+                                    intents = [
+                                        intent for intent in intents
+                                        if _intent_has_execution_price(intent)
+                                    ]
                                     if skipped_intents:
                                         session.context.update_order_statuses({
                                             intent.client_order_id: {
@@ -1734,7 +1859,10 @@ class TradingExecutor:
                                             trading_config=trading_config,
                                             exchange_config=exchange_config,
                                             signal_ts=self._intent_signal_timestamp(intent, timestamp),
-                                            current_price_override=active_prices.get(str(intent.symbol)) if daily_policy else None,
+                                            current_price_override=(
+                                                active_prices.get(str(intent.symbol))
+                                                or exit_prices.get(str(intent.symbol))
+                                            ) if daily_policy else None,
                                             strategy_run_id=run_id,
                                             direction_mode=direction_mode,
                                             rebalance_group_id=batch_ids[batch_timestamp],
@@ -1824,7 +1952,17 @@ class TradingExecutor:
                         last_market_data_log_at = 0.0
                 except Exception as exc:
                     cooldown_seconds = exchange_cooldown_seconds(exc)
-                    if cooldown_seconds or isinstance(exc, MarketDataUnavailableError) or str(exc) == "strategyV2.noMarketData":
+                    # A strategy that reads a symbol the data portal could not
+                    # load this cycle (e.g. one basket member missing from the
+                    # frame bundle) is a market-data gap, not a strategy bug:
+                    # degrade the cycle and retry instead of stopping the bot.
+                    strategy_data_gap = _is_strategy_data_unavailable(exc)
+                    if (
+                        cooldown_seconds
+                        or isinstance(exc, MarketDataUnavailableError)
+                        or str(exc).startswith("strategyV2.noMarketData")
+                        or strategy_data_gap
+                    ):
                         next_signal_poll = cycle_started + max(signal_poll, cooldown_seconds)
                         if missing_target is not None and not cooldown_seconds:
                             delay = bar_retry.delay(missing_target, signal_poll, primary.get("market"))
@@ -1833,7 +1971,11 @@ class TradingExecutor:
                         failure = (
                             exc.failure
                             if isinstance(exc, MarketDataUnavailableError)
-                            else classify_market_data_failure(str(exc) if cooldown_seconds else "No usable market data")
+                            else classify_market_data_failure(
+                                str(exc)
+                                if (cooldown_seconds or strategy_data_gap)
+                                else "No usable market data"
+                            )
                         )
                         failure_key = "|".join((
                             failure.code,
@@ -2017,6 +2159,12 @@ class TradingExecutor:
             0.0,
             float(initial_capital if strategy_equity is None else strategy_equity),
         )
+        broker_exchange_id = str(
+            exchange_config.get("exchange_id")
+            or exchange_config.get("exchangeId")
+            or member.get("exchange_id")
+            or ""
+        ).strip().lower()
         target_amount = self._target_amount(
             intent,
             current_amount,
@@ -2024,6 +2172,7 @@ class TradingExecutor:
             price,
             leverage=leverage,
             market_type=market_type,
+            exchange_id=broker_exchange_id,
         )
         if execution_mode == "live":
             target_amount = self._direction_constrained_target(
@@ -3155,6 +3304,7 @@ class TradingExecutor:
         *,
         leverage: float = 1.0,
         market_type: str = "spot",
+        exchange_id: str = "",
     ) -> float:
         value = float(intent.value)
         if not all(math.isfinite(number) for number in (current, capital, price, leverage, value)):
@@ -3183,8 +3333,12 @@ class TradingExecutor:
         if not math.isfinite(target):
             raise RuntimeError("strategyV2.invalidOrderSize")
         # IBKR rejects fractional share orders submitted through the API
-        # (error 10243), so whole-share markets must trade integral quantities.
-        if str(getattr(intent, "symbol", "") or "").startswith("USStock:"):
+        # (error 10243), so its US equity targets must resolve to integral
+        # quantities. Alpaca and other venues keep fractional sizing.
+        if (
+            str(exchange_id or "").strip().lower() == "ibkr"
+            and str(getattr(intent, "symbol", "") or "").startswith("USStock:")
+        ):
             target = math.copysign(math.floor(abs(target) + 1e-9), target)
         return target
 

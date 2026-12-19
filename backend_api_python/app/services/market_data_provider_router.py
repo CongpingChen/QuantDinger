@@ -128,20 +128,41 @@ class MarketDataProviderRouter:
                 closed_only=closed_only,
             )
         cls._require_us_stock(market, symbol=symbol, timeframe=timeframe)
-        source = cls._alpaca_source(ctx)
         started = time.monotonic()
-        rows = source.get_kline(
-            symbol, timeframe, limit, before_time=before_time,
-            after_time=after_time,
-        )
-        if closed_only and rows:
-            from app.services.market_schedule import filter_closed_equity_klines
+        rows: List[Dict[str, Any]] = []
+        failure: Optional[MarketDataFailure] = None
+        source = None
+        try:
+            source = cls._alpaca_source(ctx)
+            rows = source.get_kline(
+                symbol, timeframe, limit, before_time=before_time,
+                after_time=after_time,
+            )
+            if closed_only and rows:
+                from app.services.market_schedule import filter_closed_equity_klines
 
-            rows = filter_closed_equity_klines(rows, timeframe, "USStock")
-        rows.sort(key=lambda item: item["time"])
-        failure = None
-        if not rows:
-            failure = source.get_last_failure()
+                rows = filter_closed_equity_klines(rows, timeframe, "USStock")
+            rows.sort(key=lambda item: item["time"])
+        except Exception as exc:  # noqa: BLE001 - fallback decides the outcome
+            if not ctx.allows_fallback:
+                # Provider failures stay visible unless the operator opted into
+                # the alpaca_system fallback chain.
+                raise
+            failure = classify_market_data_failure(
+                str(exc),
+                exchange_id="alpaca",
+                market_type="spot",
+                symbol=symbol,
+                timeframe=timeframe,
+            )
+            rows = []
+        if rows:
+            cls._record(ctx, success=True, started=started)
+            return rows, None
+
+        if not ctx.allows_fallback:
+            if source is not None:
+                failure = (getattr(source, "get_last_failure", lambda: None)() or failure)
             if failure is None:
                 failure = classify_market_data_failure(
                     "Alpaca returned no K-line rows",
@@ -150,13 +171,52 @@ class MarketDataProviderRouter:
                     symbol=symbol,
                     timeframe=timeframe,
                 )
+            cls._record(
+                ctx,
+                success=False,
+                started=started,
+                error=failure.code if failure is not None else "",
+            )
+            return [], failure
+
+        if source is not None:
+            failure = (getattr(source, "get_last_failure", lambda: None)() or failure)
+        logger.warning(
+            "alpaca kline unavailable for %s %s (%s); falling back to system",
+            symbol,
+            timeframe,
+            (failure.code if failure is not None else "empty"),
+        )
+        fb_rows, fb_failure = DataSourceFactory.get_kline_with_diagnostics(
+            market=market,
+            symbol=symbol,
+            timeframe=timeframe,
+            limit=limit,
+            before_time=before_time,
+            after_time=after_time,
+            exchange_id=exchange_id,
+            market_type=market_type,
+            closed_only=closed_only,
+        )
+        if fb_rows:
+            cls._record(ctx, success=True, started=started, error="fallback_system")
+            return fb_rows, None
+        failure = fb_failure or failure
+        if failure is None:
+            failure = classify_market_data_failure(
+                "Alpaca returned no K-line rows",
+                exchange_id="alpaca",
+                market_type="spot",
+                symbol=symbol,
+                timeframe=timeframe,
+            )
         cls._record(
             ctx,
-            success=bool(rows),
+            success=False,
             started=started,
             error=failure.code if failure is not None else "",
         )
-        return rows, failure
+        return [], failure
 
     @classmethod
     def get_ticker(
@@ -181,9 +241,21 @@ class MarketDataProviderRouter:
         try:
             quote = cls._alpaca_source(ctx).get_ticker(symbol)
         except Exception as exc:
-            cls._record(ctx, success=False, started=started, error=type(exc).__name__)
-            raise
-        cls._record(ctx, success=bool(quote.get("last")), started=started)
+            if not ctx.allows_fallback:
+                cls._record(ctx, success=False, started=started, error=type(exc).__name__)
+                raise
+            logger.warning("alpaca ticker failed for %s (%s); falling back to system", symbol, type(exc).__name__)
+            quote = {}
+        if not (quote or {}).get("last") and ctx.allows_fallback:
+            quote = DataSourceFactory.get_ticker(
+                market,
+                symbol,
+                exchange_id=exchange_id,
+                market_type=market_type,
+            )
+            cls._record(ctx, success=bool(quote.get("last")), started=started, error="fallback_system")
+            return quote
+        cls._record(ctx, success=bool((quote or {}).get("last")), started=started)
         return quote
 
     @classmethod
@@ -209,12 +281,33 @@ class MarketDataProviderRouter:
         try:
             quotes = cls._alpaca_source(ctx).get_tickers(symbols)
         except Exception as exc:
-            cls._record(ctx, success=False, started=started, error=type(exc).__name__)
-            raise
+            if not ctx.allows_fallback:
+                cls._record(ctx, success=False, started=started, error=type(exc).__name__)
+                raise
+            logger.warning(
+                "alpaca tickers failed for %d symbols (%s); falling back to system",
+                len(symbols),
+                type(exc).__name__,
+            )
+            quotes = {}
+        quotes = dict(quotes or {})
+        used_fallback = False
+        if ctx.allows_fallback:
+            missing = [s for s in symbols if not (quotes.get(s) or {}).get("last")]
+            if missing:
+                fallback = DataSourceFactory.get_tickers(
+                    market,
+                    missing,
+                    exchange_id=exchange_id,
+                    market_type=market_type,
+                )
+                quotes.update(fallback or {})
+                used_fallback = True
         cls._record(
             ctx,
             success=any(bool(item.get("last")) for item in quotes.values()),
             started=started,
+            error="fallback_system" if used_fallback else "",
         )
         return quotes
 

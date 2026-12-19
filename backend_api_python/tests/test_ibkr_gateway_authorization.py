@@ -37,6 +37,7 @@ def test_owner_removal_disable_and_demotion_block_cached_client(owners, monkeypa
     sdk = Mock()
     sdk.isConnected.return_value = True
     sdk.positions.return_value = []
+    sdk.portfolio.return_value = []
     client._ib = sdk
     monkeypatch.setattr(ibkr_module, "_ensure_event_loop", lambda: None)
     assert client.get_positions(raise_on_error=True) == []

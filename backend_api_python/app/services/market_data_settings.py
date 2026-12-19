@@ -92,7 +92,7 @@ def _validate_user_setting(
     provider = str(provider or "system").strip().lower()
     if provider == "system":
         return system_context()
-    if provider != "alpaca":
+    if provider not in {"alpaca", "alpaca_system"}:
         raise MarketDataContextError("marketData.unsupportedProvider")
     if int(credential_id or 0) <= 0:
         raise MarketDataContextError("marketData.credentialRequired")
@@ -102,7 +102,7 @@ def _validate_user_setting(
         raise MarketDataContextError("marketData.alpacaSipRequired")
     context = normalize_context(
         MarketDataContext(
-            provider="alpaca",
+            provider=provider,
             user_id=int(user_id or 0),
             credential_id=int(credential_id),
             feed="iex",
@@ -188,13 +188,13 @@ def resolve_user_market_data_context(
     provider = str(row.get("provider") or "system").strip().lower()
     if provider in ("", "system"):
         return system_context()
-    if provider != "alpaca":
+    if provider not in {"alpaca", "alpaca_system"}:
         raise MarketDataContextError("marketData.unsupportedProvider")
     if not row.get("acknowledgeIexDataQuality"):
         raise MarketDataContextError("marketData.iexAcknowledgementRequired")
     return normalize_context(
         MarketDataContext(
-            provider="alpaca",
+            provider=provider,
             user_id=int(user_id or 0),
             credential_id=int(row.get("credentialId") or 0),
             feed=str(row.get("feed") or "iex"),
@@ -226,7 +226,7 @@ def resolve_strategy_market_data_context(
     provider = str(section.get("provider") or "system").strip().lower()
     if provider in ("", "system"):
         return system_context()
-    if provider != "alpaca":
+    if provider not in {"alpaca", "alpaca_system"}:
         raise MarketDataContextError("marketData.unsupportedProvider")
 
     try:
@@ -258,7 +258,7 @@ def resolve_strategy_market_data_context(
 
     return normalize_context(
         MarketDataContext(
-            provider="alpaca",
+            provider=provider,
             user_id=int(user_id or 0),
             credential_id=credential_id,
             feed=feed,

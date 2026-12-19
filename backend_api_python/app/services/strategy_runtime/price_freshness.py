@@ -11,6 +11,28 @@ from app.services.market_schedule import CALENDAR_BY_MARKET, equity_order_sessio
 
 
 DEFAULT_EQUITY_QUOTE_MAX_AGE_MINUTES = 16
+# Provider/exchange timestamps can lead the local clock by a small amount.
+# Allow a short future window instead of rejecting genuinely fresh quotes.
+QUOTE_CLOCK_SKEW_TOLERANCE_SECONDS = 2.0
+# Tolerate tiny cross-fetch price drift (one tick) when comparing the snapshot
+# price with the quote payload that arrived in the same cycle.
+QUOTE_PRICE_MATCH_REL_TOLERANCE = 0.001
+QUOTE_PRICE_MATCH_ABS_TOLERANCE = 0.01
+
+
+def _quote_within_fresh_window(current_ts: float, observed: float, max_age: float) -> bool:
+    age = current_ts - observed
+    return -QUOTE_CLOCK_SKEW_TOLERANCE_SECONDS <= age <= max_age
+
+
+def _quote_price_matches(price: float, quoted_price: float) -> bool:
+    if quoted_price <= 0:
+        return False
+    tolerance = max(
+        QUOTE_PRICE_MATCH_ABS_TOLERANCE,
+        abs(float(price)) * QUOTE_PRICE_MATCH_REL_TOLERANCE,
+    )
+    return abs(float(price) - float(quoted_price)) <= tolerance
 
 
 def parse_equity_quote_max_age_minutes(value):
@@ -61,6 +83,7 @@ def filter_execution_prices(prices, equity_quotes, *, now, execution_mode):
     if execution_mode != "live":
         return prices
     current = pd.Timestamp(now)
+    current_ts = current.timestamp()
     max_age = equity_quote_max_age_seconds()
     accepted = {}
     for key, price in prices.items():
@@ -79,15 +102,56 @@ def filter_execution_prices(prices, equity_quotes, *, now, execution_mode):
             continue
         if not observed or not isfinite(price) or price <= 0:
             continue
-        if quoted_price != price:
+        if not _quote_price_matches(price, quoted_price):
             continue
-        if not 0 <= current.timestamp() - observed <= max_age:
+        if not _quote_within_fresh_window(current_ts, observed, max_age):
             report(quote.get("quote_source") or market, "execution_check", "stale")
             continue
+        # Clamp a slightly future observation to the local clock so the regular
+        # session boundary check cannot reject a fresh exchange timestamp.
+        queued_at = pd.Timestamp(min(observed, current_ts), unit="s", tz="UTC")
         if equity_order_session_error(
             market, now=current.to_pydatetime(),
-            queued_at=pd.Timestamp(observed, unit="s", tz="UTC"),
+            queued_at=queued_at,
         ):
             continue
         accepted[key] = price
     return accepted
+
+
+def filter_exit_prices(prices, equity_quotes, *, now, execution_mode):
+    """Return prices usable for risk-reducing exits only.
+
+    Entries keep the strict quote/price equality contract. Exits may use the
+    receipt-clocked price already vetted by the caller even when the quote
+    metadata/price snapshot disagrees slightly, so stale metadata can never
+    strand a position (for example across the close).
+    """
+    if execution_mode != "live":
+        return dict(prices)
+    current_ts = pd.Timestamp(now).timestamp()
+    max_age = equity_quote_max_age_seconds()
+    exits = {}
+    for key, price in prices.items():
+        market = str(key).split(":", 1)[0]
+        if market not in CALENDAR_BY_MARKET:
+            if isfinite(float(price or 0)) and float(price or 0) > 0:
+                exits[key] = price
+            continue
+        if not isfinite(price) or price <= 0:
+            continue
+        quote = equity_quotes.get(key) or {}
+        observed = observation_time(quote)
+        if not observed:
+            # Never fabricate an exit price without a provider observation time.
+            continue
+        if not _quote_within_fresh_window(current_ts, observed, max_age):
+            continue
+        queued_at = pd.Timestamp(min(observed, current_ts), unit="s", tz="UTC")
+        if equity_order_session_error(
+            market, now=pd.Timestamp(now).to_pydatetime(),
+            queued_at=queued_at,
+        ):
+            continue
+        exits[key] = price
+    return exits

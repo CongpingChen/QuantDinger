@@ -69,6 +69,17 @@ def test_five_hundred_stock_portfolio_reads_positions_once():
     assert pricing_members(candidates, positions, require_complete=True) == candidates
 
 
+def test_small_universe_prices_only_held_or_primary_instruments():
+    candidates = [
+        dict(key='USStock:AAA', symbol='AAA', market_type='spot'),
+        dict(key='USStock:BBB', symbol='BBB', market_type='spot'),
+        dict(key='USStock:CCC', symbol='CCC', market_type='spot'),
+    ]
+    assert pricing_members(candidates, {}) == [candidates[0]]
+    assert pricing_members(candidates, {'USStock:BBB::long': {'amount': 2}}) == [candidates[1]]
+    assert pricing_members(candidates, {}, require_complete=True) == candidates
+
+
 def test_live_position_snapshot_normalizes_database_decimals():
     candidates = [dict(key='USStock:AAA', symbol='AAA', market_type='spot')]
     executor = SimpleNamespace(_get_current_positions=lambda *_args: [dict(

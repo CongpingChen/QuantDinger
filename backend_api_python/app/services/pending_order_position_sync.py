@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -50,6 +51,7 @@ from app.services.pending_orders.live_order_support import bind_instrument_produ
 from app.services.strategy_lifecycle import (
     auto_stop_live_strategy,
     is_fatal_exchange_error,
+    is_transient_connectivity_error,
     should_skip_position_sync,
 )
 from app.services.strategy_runtime.exit_residuals import reconcile_spot_exit_residuals
@@ -62,6 +64,115 @@ logger = get_logger(__name__)
 IBKRClient = None
 AlpacaClient = None
 _POSITION_SYNC_FD_BACKOFF_UNTIL = 0.0
+
+_POSITION_SYNC_CONNECTIVITY_LOCK = threading.Lock()
+_POSITION_SYNC_CONNECTIVITY_FAILURES: Dict[int, int] = {}
+POSITION_SYNC_CONNECTIVITY_THRESHOLD = 5
+POSITION_SYNC_CLIENT_CONNECT_ATTEMPTS = 3
+POSITION_SYNC_CLIENT_RETRY_DELAY_SEC = 1.5
+
+
+def clear_position_sync_connectivity_failures(strategy_id: int) -> None:
+    with _POSITION_SYNC_CONNECTIVITY_LOCK:
+        _POSITION_SYNC_CONNECTIVITY_FAILURES.pop(int(strategy_id), None)
+
+
+def reset_position_sync_connectivity_state_for_tests() -> None:
+    with _POSITION_SYNC_CONNECTIVITY_LOCK:
+        _POSITION_SYNC_CONNECTIVITY_FAILURES.clear()
+
+
+def _register_position_sync_connectivity_failure(
+    strategy_id: int, threshold: int | None = None
+) -> tuple[int, int]:
+    limit = max(1, int(threshold or POSITION_SYNC_CONNECTIVITY_THRESHOLD))
+    with _POSITION_SYNC_CONNECTIVITY_LOCK:
+        count = int(_POSITION_SYNC_CONNECTIVITY_FAILURES.get(int(strategy_id), 0)) + 1
+        _POSITION_SYNC_CONNECTIVITY_FAILURES[int(strategy_id)] = count
+    return count, limit
+
+
+def handle_position_sync_fatal_error(
+    strategy_id: int,
+    msg: str,
+    *,
+    source: str,
+    threshold: int | None = None,
+) -> bool:
+    """Auto-stop on deterministic fatal errors; tolerate transient blips.
+
+    Auth/credential/contract errors still stop the strategy immediately.
+    Transient connectivity errors only stop it after `threshold` consecutive
+    sync cycles fail, so a single network hiccup does not kill a live run.
+    Returns True when the error was classified as fatal (caller must skip the
+    current sync cycle either way).
+    """
+    reason = str(msg or "").strip()
+    if not is_fatal_exchange_error(reason):
+        return False
+    sid = int(strategy_id)
+    if is_transient_connectivity_error(reason):
+        count, limit = _register_position_sync_connectivity_failure(sid, threshold)
+        if count <= limit or count % max(1, limit) == 0:
+            logger.warning(
+                "[PositionSync] Strategy %s transient connectivity failure (%s); "
+                "keeping strategy running and retrying next cycle. source=%s error=%s",
+                sid,
+                count,
+                source,
+                reason,
+            )
+        return True
+    clear_position_sync_connectivity_failures(sid)
+    logger.error(
+        "[PositionSync] Strategy %s fatal client error; auto-stopping. source=%s error=%s",
+        sid,
+        source,
+        reason,
+    )
+    auto_stop_live_strategy(sid, reason, source=source)
+    return True
+
+
+def create_position_sync_client_with_retry(
+    sync_config: Dict[str, Any],
+    *,
+    market_type: str,
+    user_id: int | None = None,
+    attempts: int | None = None,
+    retry_delay_sec: float | None = None,
+):
+    """Create a broker client, retrying transient connectivity errors only."""
+    tries = max(1, int(attempts or POSITION_SYNC_CLIENT_CONNECT_ATTEMPTS))
+    delay = float(
+        POSITION_SYNC_CLIENT_RETRY_DELAY_SEC
+        if retry_delay_sec is None
+        else retry_delay_sec
+    )
+    last_error: Exception | None = None
+    client_kwargs = {"market_type": market_type}
+    if user_id is not None:
+        client_kwargs["user_id"] = user_id
+    for attempt in range(tries):
+        try:
+            return create_client(sync_config, **client_kwargs)
+        except Exception as exc:  # noqa: BLE001 - classified below
+            last_error = exc
+            transient = is_transient_connectivity_error(str(exc))
+            if attempt >= tries - 1 or not transient:
+                raise
+            logger.warning(
+                "[PositionSync] transient connect failure (attempt %s/%s); retrying in %.1fs. error=%s",
+                attempt + 1,
+                tries,
+                delay,
+                exc,
+            )
+            time.sleep(delay)
+            delay *= 2
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("position sync client creation failed")  # pragma: no cover
 
 
 def _position_sync_client_config(exchange_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -664,20 +775,18 @@ class PendingOrderPositionSyncMixin:
                     # Try to create the client; skip strategies with invalid exchange config.
                     sync_config = _position_sync_client_config(exchange_config)
                     try:
-                        client = create_client(sync_config, market_type=market_type, user_id=sync_user_id)
+                        client = create_position_sync_client_with_retry(
+                            sync_config, market_type=market_type, user_id=sync_user_id
+                        )
                     except Exception as e:
                         msg = str(e)
-                        if is_fatal_exchange_error(msg):
-                            logger.error(
-                                "[PositionSync] Strategy %s fatal client error; auto-stopping. error=%s",
-                                sid,
-                                msg,
-                            )
-                            auto_stop_live_strategy(int(sid), msg, source="position_sync_client")
-                        else:
-                            logger.debug(
-                                f"[PositionSync] Strategy {sid} skipped: failed to create client (exchange_id={exchange_id}): {e}"
-                            )
+                        if handle_position_sync_fatal_error(
+                            int(sid), msg, source="position_sync_client"
+                        ):
+                            continue
+                        logger.debug(
+                            f"[PositionSync] Strategy {sid} skipped: failed to create client (exchange_id={exchange_id}): {e}"
+                        )
                         continue
 
                     if isinstance(client, BinanceFuturesClient) and market_type == "swap":
@@ -689,9 +798,9 @@ class PendingOrderPositionSyncMixin:
                                 set_exchange_sync_backoff(cache_key, seconds=_position_sync_fd_backoff_sec())
                                 _activate_position_sync_fd_backoff(msg)
                                 return
-                            if is_fatal_exchange_error(msg):
-                                logger.error(f"[PositionSync] Strategy {sid} fatal auth error; auto-stopping. error={msg}")
-                                auto_stop_live_strategy(int(sid), msg, source="position_sync_binance")
+                            if handle_position_sync_fatal_error(
+                                int(sid), msg, source="position_sync_binance"
+                            ):
                                 continue
                             if is_exchange_rate_limit_error(msg):
                                 set_exchange_sync_backoff(cache_key)
@@ -736,9 +845,9 @@ class PendingOrderPositionSyncMixin:
                                 set_exchange_sync_backoff(cache_key, seconds=_position_sync_fd_backoff_sec())
                                 _activate_position_sync_fd_backoff(msg)
                                 return
-                            if is_fatal_exchange_error(msg):
-                                logger.error(f"[PositionSync] Strategy {sid} fatal auth error; auto-stopping. error={msg}")
-                                auto_stop_live_strategy(int(sid), msg, source="position_sync_okx")
+                            if handle_position_sync_fatal_error(
+                                int(sid), msg, source="position_sync_okx"
+                            ):
                                 continue
                             # Non-fatal: keep syncing other strategies, but don't crash the worker loop.
                             logger.error(f"[PositionSync] Strategy {sid} get_positions failed: {msg}", exc_info=True)
@@ -965,15 +1074,11 @@ class PendingOrderPositionSyncMixin:
                                 set_exchange_sync_backoff(cache_key, seconds=_position_sync_fd_backoff_sec())
                                 _activate_position_sync_fd_backoff(msg)
                                 return
-                            if is_fatal_exchange_error(msg):
-                                logger.error(
-                                    "[PositionSync] Strategy %s IBKR fatal error; auto-stopping. error=%s",
-                                    sid,
-                                    msg,
-                                )
-                                auto_stop_live_strategy(int(sid), msg, source="position_sync_ibkr")
-                            else:
-                                logger.error(f"[PositionSync] Strategy {sid} IBKR get_positions failed: {e}", exc_info=True)
+                            if handle_position_sync_fatal_error(
+                                int(sid), msg, source="position_sync_ibkr"
+                            ):
+                                continue
+                            logger.error(f"[PositionSync] Strategy {sid} IBKR get_positions failed: {e}", exc_info=True)
                             continue
                         require_position_rows(positions, ("quantity",), ("symbol", "ib_symbol"))
                         if isinstance(positions, list):
@@ -1057,17 +1162,9 @@ class PendingOrderPositionSyncMixin:
                                 set_exchange_sync_backoff(cache_key, seconds=_position_sync_fd_backoff_sec())
                                 _activate_position_sync_fd_backoff(str(e))
                                 return
-                            if is_fatal_exchange_error(str(e)):
-                                logger.error(
-                                    "[PositionSync] Strategy %s fatal spot wallet error; auto-stopping. error=%s",
-                                    sid,
-                                    e,
-                                )
-                                auto_stop_live_strategy(
-                                    int(sid),
-                                    str(e),
-                                    source="position_sync_spot_wallet",
-                                )
+                            if handle_position_sync_fatal_error(
+                                int(sid), str(e), source="position_sync_spot_wallet"
+                            ):
                                 continue
                             logger.error(
                                 f"[PositionSync] Strategy {sid} spot wallet sync failed: {e}",
@@ -1104,6 +1201,7 @@ class PendingOrderPositionSyncMixin:
                            for sides in mapping.values() for v in sides.values()):
                         raise ValueError("positionOwnership.snapshotUnavailable")
                     set_position_sync_snapshot(cache_key, exch_size, exch_entry_price, exch_inst_id, valuations)
+                    clear_position_sync_connectivity_failures(int(sid))
 
                 try:
                     cred_id = credential_id_from_exchange_config(exchange_config)
@@ -1230,9 +1328,8 @@ class PendingOrderPositionSyncMixin:
                 if is_file_descriptor_exhausted(e):
                     _activate_position_sync_fd_backoff(msg)
                     return
-                if is_fatal_exchange_error(msg):
-                    logger.error(f"[PositionSync] Strategy {sid} fatal error; auto-stopping. error={msg}", exc_info=True)
-                    auto_stop_live_strategy(int(sid), msg, source="position_sync")
+                if handle_position_sync_fatal_error(int(sid), msg, source="position_sync"):
+                    pass
                 else:
                     logger.error(f"position sync: strategy_id={sid} failed: {e}", exc_info=True)
             finally:

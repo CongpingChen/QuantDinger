@@ -23,6 +23,7 @@ def acquire_runtime_feed(
     static: bool,
     instruments: list[dict],
     rest_fallback: Callable[[], dict[str, float]],
+    owner_key: str = "",
 ) -> PublicMarketPriceFeedHandle | None:
     # A subscription captures immutable keys. A changing pool must read its current members.
     if not static or not instruments:
@@ -46,6 +47,7 @@ def acquire_runtime_feed(
         return None
     return acquire_public_market_price_feed(
         exchange_id=venue, market_type=product, instruments=instruments, rest_fallback=rest_fallback,
+        owner_key=owner_key,
     )
 
 

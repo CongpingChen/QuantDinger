@@ -83,6 +83,40 @@ def is_fatal_exchange_error(msg: str) -> bool:
     return any(t in m for t in tokens)
 
 
+_TRANSIENT_CONNECTIVITY_TOKENS = (
+    "connect call failed",
+    "network is unreachable",
+    "no route to host",
+    "errno 101",
+    "errno 111",
+    "connection refused",
+    "connection reset",
+    "failed to connect to ibkr",
+    "ibkr connection failed",
+    "make sure api port on tws",
+    "timed out",
+    "timeout",
+    "temporarily unavailable",
+    "temporary failure",
+    "service unavailable",
+    "bad gateway",
+    "try again",
+)
+
+
+def is_transient_connectivity_error(msg: str) -> bool:
+    """Return True for broker/network reachability blips that deserve retries.
+
+    Such errors are still fatal when they persist, but a single blip (for
+    example a Docker Desktop host-gateway hiccup) must not auto-stop a live
+    strategy on the first occurrence.
+    """
+    m = (msg or "").lower()
+    if not m:
+        return False
+    return any(t in m for t in _TRANSIENT_CONNECTIVITY_TOKENS)
+
+
 def is_recoverable_position_error(reason: str) -> bool:
     from app.services.pending_orders.error_classification import is_exchange_price_band_error
 
@@ -377,6 +411,10 @@ def maybe_auto_stop_on_exchange_error(
     from app.services.strategy_runtime.cooldown import exchange_cooldown_seconds
 
     if exchange_cooldown_seconds(reason):
+        return False
+    if is_transient_connectivity_error(reason):
+        # Network/broker reachability blips keep the strategy alive and
+        # retrying; stale-price protection already pauses entries/exits.
         return False
     if is_fatal_exchange_error(reason):
         if perform_stop:

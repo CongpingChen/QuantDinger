@@ -110,7 +110,12 @@ from app.utils.request_priority import request_priority
 from app.observability.trading import order_path
 from app.services.trade_service import trade_service
 from app.utils.strategy_runtime_logs import append_strategy_log
-from app.services.strategy_lifecycle import auto_stop_live_strategy, is_fatal_exchange_error, record_pending_order_outcome
+from app.services.strategy_lifecycle import (
+    auto_stop_live_strategy,
+    is_fatal_exchange_error,
+    is_transient_connectivity_error,
+    record_pending_order_outcome,
+)
 
 # Load optional broker SDKs only when the corresponding client is requested.
 IBKRClient = None
@@ -1732,7 +1737,7 @@ class PendingOrderWorker(
             _console_print(f"[worker] create_client_failed: strategy_id={strategy_id} pending_id={order_id} err={e}")
             _notify_live_best_effort(status="failed", error=f"create_client_failed:{e}")
             append_strategy_log(strategy_id, "error", f"Exchange client creation failed ({exchange_id}): {e}")
-            if is_fatal_exchange_error(str(e)):
+            if is_fatal_exchange_error(str(e)) and not is_transient_connectivity_error(str(e)):
                 auto_stop_live_strategy(int(strategy_id), str(e), source="pending_order_client")
             return
 
@@ -2282,7 +2287,7 @@ class PendingOrderWorker(
             _console_print(f"[worker] order unexpected error: strategy_id={strategy_id} pending_id={order_id} err={e}")
             _notify_live_best_effort(status="failed", error=str(e), amount_hint=amount, price_hint=ref_price)
             append_strategy_log(strategy_id, "error", f"Unexpected order error ({exchange_id} {symbol} {signal_type}): {e}")
-            if is_fatal_exchange_error(str(e)):
+            if is_fatal_exchange_error(str(e)) and not is_transient_connectivity_error(str(e)):
                 auto_stop_live_strategy(
                     int(strategy_id),
                     str(e),
@@ -2664,7 +2669,7 @@ class PendingOrderWorker(
             _console_print(f"[worker] IBKR order exception: strategy_id={strategy_id} pending_id={order_id} err={e}")
             _notify_live_best_effort(status="failed", error=str(e))
             append_strategy_log(strategy_id, "error", f"IBKR order exception ({symbol} {signal_type}): {e}")
-            if is_fatal_exchange_error(str(e)):
+            if is_fatal_exchange_error(str(e)) and not is_transient_connectivity_error(str(e)):
                 auto_stop_live_strategy(int(strategy_id), str(e), source="ibkr_order")
 
     def _execute_alpaca_order(self, **kwargs) -> None:

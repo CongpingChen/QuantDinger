@@ -68,7 +68,7 @@ def test_maybe_auto_stop_repeated():
     from app.services.strategy_lifecycle import maybe_auto_stop_on_exchange_error
 
     with patch("app.services.strategy_lifecycle.auto_stop_live_strategy") as stop:
-        assert not maybe_auto_stop_on_exchange_error(1, "timeout", consecutive_failures=2, consecutive_threshold=5)
+        assert not maybe_auto_stop_on_exchange_error(1, "Exchange error 500", consecutive_failures=2, consecutive_threshold=5)
         stop.assert_not_called()
-        assert maybe_auto_stop_on_exchange_error(1, "timeout", consecutive_failures=5, consecutive_threshold=5)
+        assert maybe_auto_stop_on_exchange_error(1, "Exchange error 500", consecutive_failures=5, consecutive_threshold=5)
         stop.assert_called_once()

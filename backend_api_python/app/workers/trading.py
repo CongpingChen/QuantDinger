@@ -254,11 +254,26 @@ class TradingWorker:
                     )
                     if not cooldown_wait and deadline_expired:
                         ready = False
+                        hint = ""
                         if command.strategy_id in self._local_strategy_ids():
-                            ready, _hint = self.executor.wait_strategy_running(command.strategy_id, timeout=0.5)
-                        if not ready:
+                            ready, hint = self.executor.wait_strategy_running(command.strategy_id, timeout=0.5)
+                        if ready:
+                            result = {**result, "status": "running"}
+                        elif (
+                            hint == "strategyRuntime.startFailed"
+                            and command.strategy_id in self._local_strategy_ids()
+                        ):
+                            # Runtime is alive and waiting for market data
+                            # (degraded). Keep it running instead of stopping
+                            # the strategy on a data outage.
+                            result = {**result, "status": "starting", "startup_retry_at": time.time()}
+                            append_strategy_log(
+                                command.strategy_id,
+                                "warning",
+                                "Strategy runtime still waiting for startup market data; keeping it running.",
+                            )
+                        else:
                             raise RuntimeError("strategyRuntime.startFailed")
-                        result = {**result, "status": "running"}
                 if result.get("status") == "starting":
                     # A deferred command is no longer renewable as processing.
                     self._lease_heartbeat.forget_command()

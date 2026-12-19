@@ -158,7 +158,7 @@ def load_live_frequency_frames(
         {"data_context": data_context}
         if data_context is not None
         and str(getattr(data_context, "provider", "") or "").strip().lower()
-        == "alpaca"
+        in {"alpaca", "alpaca_system"}
         else {}
     )
     bundles, skipped = service.fetch_frequency_frames(

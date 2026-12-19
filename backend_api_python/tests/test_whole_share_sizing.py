@@ -22,6 +22,7 @@ def test_target_percent_floors_to_whole_shares_for_us_equity():
         capital=20000.0,
         price=350.34,
         market_type="spot",
+        exchange_id="ibkr",
     )
     assert target == 11.0
 
@@ -33,6 +34,7 @@ def test_target_percent_never_rounds_up_past_the_budget():
         capital=20000.0,
         price=360.565,
         market_type="spot",
+        exchange_id="ibkr",
     )
     assert target == 3.0
     assert target * 360.565 <= 20000.0 * 0.064 + 1e-9
@@ -45,8 +47,21 @@ def test_target_quantity_is_floored_for_us_equity():
         capital=20000.0,
         price=450.0,
         market_type="spot",
+        exchange_id="ibkr",
     )
     assert target == 7.0
+
+
+def test_fractional_alpaca_us_equity_quantities_are_preserved():
+    target = TradingExecutor._target_amount(
+        _intent("USStock:MSFT", "target_quantity", 7.9),
+        current=0.0,
+        capital=20000.0,
+        price=450.0,
+        market_type="spot",
+        exchange_id="alpaca",
+    )
+    assert target == pytest.approx(7.9)
 
 
 def test_fractional_quantities_are_preserved_for_crypto():

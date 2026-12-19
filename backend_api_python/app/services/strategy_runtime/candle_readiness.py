@@ -64,6 +64,34 @@ def signal_bar_targets(candidates, frequency, frames, now=None):
     )
 
 
+def split_members_by_readiness(bundles, candidates, now=None):
+    """Partition candidates into (ready, incomplete) by latest closed-bar readiness.
+
+    Mirrors ``runtime_frames_ready`` per member so callers can run a degraded,
+    exit-only cycle instead of failing the whole strategy when a single
+    illiquid instrument has no fresh candle.
+    """
+    current = now or datetime.now(timezone.utc)
+    eligible = current - timedelta(seconds=2)
+    ready, incomplete = [], []
+    for member in candidates or []:
+        key = str(member.get("key") or "")
+        ok = bool(bundles)
+        for frequency, frames in (bundles or {}).items():
+            frame = frames.get(key)
+            if not frame_is_current(frame, member, frequency, current):
+                ok = False
+                break
+            if expected_bar(member, frequency, eligible, frame) != expected_bar(member, frequency, current, frame):
+                ok = False
+                break
+        if ok:
+            ready.append(member)
+        else:
+            incomplete.append(member)
+    return ready, incomplete
+
+
 def runtime_frames_ready(bundles, candidates, now=None):
     if not bundles or not candidates:
         return False

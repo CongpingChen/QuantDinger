@@ -38,12 +38,18 @@ def public_feed_key(
     exchange_id: str,
     market_type: str,
     instruments: Iterable[Mapping[str, Any]],
-) -> tuple[str, str, tuple[tuple[str, str, str, str], ...]]:
-    """Return an exchange-scoped identity for an exact public subscription set."""
+    owner_key: str = "",
+) -> tuple[str, str, tuple[tuple[str, str, str, str], ...], str]:
+    """Return an exchange-scoped identity for an exact public subscription set.
+
+    `owner_key` isolates REST fallback caches per runtime/strategy so one
+    runtime's cached prices never leak into another runtime's quote metadata.
+    """
     return (
         str(exchange_id or "").strip().lower(),
         _normalized_market_type(market_type),
         tuple(sorted(_instrument_identity(item) for item in instruments)),
+        str(owner_key or ""),
     )
 
 
@@ -172,12 +178,14 @@ class SharedPublicMarketPriceFeedRegistry:
         instruments: Iterable[Mapping[str, Any]],
         rest_fallback: RestFallback,
         fallback_ttl_seconds: float = 1.0,
+        owner_key: str = "",
     ) -> PublicMarketPriceFeedHandle:
         instrument_list = [dict(item) for item in instruments]
         key = public_feed_key(
             exchange_id=exchange_id,
             market_type=market_type,
             instruments=instrument_list,
+            owner_key=owner_key,
         )
         with self._lock:
             leases = self._cover(key)
@@ -287,11 +295,12 @@ def acquire_public_market_price_feed(
     market_type: str,
     instruments: Iterable[Mapping[str, Any]],
     rest_fallback: RestFallback,
+    owner_key: str = "",
 ) -> PublicMarketPriceFeedHandle:
     instrument_list = [dict(item) for item in instruments]
     fallback_ttl_seconds = max(
         0.05,
-        float(os.getenv("SHARED_PUBLIC_MARKET_FALLBACK_TTL_SEC", "1")),
+        float(os.getenv("SHARED_PUBLIC_MARKET_FALLBACK_TTL_SEC", "2")),
     )
     if _enabled(os.getenv("SHARED_PUBLIC_MARKET_FEED_ENABLED", "1")):
         return shared_public_market_price_feed_registry.acquire(
@@ -300,6 +309,7 @@ def acquire_public_market_price_feed(
             instruments=instrument_list,
             rest_fallback=rest_fallback,
             fallback_ttl_seconds=fallback_ttl_seconds,
+            owner_key=owner_key,
         )
 
     feed = PublicMarketPriceFeed(

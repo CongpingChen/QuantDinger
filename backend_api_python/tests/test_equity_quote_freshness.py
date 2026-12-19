@@ -57,7 +57,7 @@ def test_provider_times_have_explicit_timezone_and_seconds():
     assert quote_timestamp(NOW.isoformat()) == NOW.timestamp()
 
 
-@pytest.mark.parametrize("age,valid", [(0, True), (60, True), (90, True), (91, True), (300, True), (900, True), (960, True), (961, False), (-1, False)])
+@pytest.mark.parametrize("age,valid", [(0, True), (60, True), (90, True), (91, True), (300, True), (900, True), (960, True), (961, False), (-1, True), (-2, True), (-2.5, False), (-5, False)])
 def test_quote_age_is_based_on_provider_time(age, valid):
     assert bool(filtered(NOW.timestamp() - age)) is valid
 
@@ -90,6 +90,39 @@ def test_fresh_timestamp_cannot_validate_a_different_cached_price(price):
         {KEY: 171.17}, {KEY: {"last": price, "quote_time": NOW.timestamp()}},
         now=NOW, execution_mode="live",
     ) == {}
+
+
+def test_one_tick_cross_fetch_price_drift_is_tolerated():
+    accepted = filter_execution_prices(
+        {KEY: 171.17},
+        {KEY: {"last": 171.16, "quote_time": NOW.timestamp()}},
+        now=NOW,
+        execution_mode="live",
+    )
+    assert accepted == {KEY: 171.17}
+
+
+def test_slightly_future_exchange_timestamp_is_clamped_to_local_clock():
+    observed = NOW.timestamp() + 0.4
+    accepted = filter_execution_prices(
+        {KEY: 171.17},
+        {KEY: {"last": 171.17, "quote_time": observed}},
+        now=NOW,
+        execution_mode="live",
+    )
+    assert accepted == {KEY: 171.17}
+
+
+def test_exit_filter_allows_price_metadata_mismatch_but_rejects_stale():
+    from app.services.strategy_runtime.price_freshness import filter_exit_prices
+
+    prices = {KEY: 171.17, "USStock:OLD": 10.0}
+    quotes = {
+        KEY: {"last": 169.99, "quote_time": NOW.timestamp()},
+        "USStock:OLD": {"last": 10.0, "quote_time": NOW.timestamp() - 961},
+    }
+    exits = filter_exit_prices(prices, quotes, now=NOW, execution_mode="live")
+    assert exits == {KEY: 171.17}
 
 
 @pytest.mark.parametrize("market,now,observed", [
