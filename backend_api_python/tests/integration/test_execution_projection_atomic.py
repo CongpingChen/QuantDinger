@@ -6,13 +6,17 @@ Only table definitions are copied; account data and brokers are never used.
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from uuid import uuid4
 
 import pytest
 
 from app.services.execution_streams import processor as module
+from app.services.grid.resting_orders_repo import GridRestingOrderRepository
 from app.services.live_trading import records
+from app.services.live_trading.fill_accounting import posted_totals
 from app.services.live_trading.leg_context import LegContext
+from app.services.pending_order_worker import PendingOrderWorker
 from app.services.pending_orders import fill_records
 from app.utils import db_postgres as pg
 
@@ -31,8 +35,10 @@ def projection(monkeypatch):
     admin.autocommit = True
     tables = (
         "pending_orders",
+        "qd_grid_resting_orders",
         "qd_live_order_bindings",
         "qd_live_order_binding_identifiers",
+        "qd_quick_trades",
         "qd_strategy_positions",
         "qd_strategy_trades",
         "strategy_order_fills",
@@ -175,6 +181,36 @@ def test_concurrent_duplicate_event_is_applied_once(projection, cumulative):
     assert_ledger(query, 1)
 
 
+def test_burst_projects_each_order_once_across_strategies(projection, monkeypatch):
+    processor, event, binding, query = projection
+    monkeypatch.setattr(fill_records, "resolve_leg_context", lambda **kw: LegContext(
+        credential_id=1, pending_order_id=kw["pending_order_id"], fill_source="private_websocket",
+    ))
+    query("""INSERT INTO pending_orders
+        (id,user_id,strategy_id,symbol,signal_type,market_type,execution_mode,status,amount,price,idempotency_key)
+        SELECT i,1,i,'BTC/USDT','open_long','swap','live','sent',1,100,'burst-'||i
+        FROM generate_series(2,33) AS i""")
+    query("""INSERT INTO qd_live_order_bindings
+        (id,credential_id,exchange_id,market_type,owner_type,owner_id,strategy_id,pending_order_id)
+        SELECT i,1,'binance','swap','pending_order',i,i,i FROM generate_series(2,33) AS i""")
+
+    def replay(i):
+        fill = dict(event, id=i + 100, exchange_fill_id=f"fill-{i}",
+                    exchange_order_id=f"order-{i}", order_status="filled")
+        owner = dict(binding, id=i, pending_order_id=i, strategy_id=i, strategy_run_id=i)
+        processor._process_pending_order(fill, owner)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(replay, [i for i in range(2, 34) for _ in range(4)] * 2))
+    assert query("SELECT count(*) AS n FROM pending_orders WHERE status='filled' AND filled=1")[0]["n"] == 32
+    assert query("SELECT count(*) AS n FROM qd_live_order_bindings WHERE observed_filled=1")[0]["n"] == 32
+    for table, field in (("qd_strategy_trades", "amount"), ("strategy_order_fills", "quantity")):
+        row = query(f"SELECT COUNT(*) AS n, SUM({field}) AS qty, SUM(commission_quote) AS fee FROM {table}")[0]
+        assert row["n"] == 32 and float(row["qty"]) == 32
+        assert float(row["fee"]) == pytest.approx(3.2)
+    assert query("SELECT count(*) AS n FROM qd_strategy_positions WHERE size=1")[0]["n"] == 32
+
+
 def test_subsequent_partial_fill_keeps_quantity_and_fees_consistent(projection):
     processor, event, binding, query = projection
     processor._process_pending_order(event, binding)
@@ -254,6 +290,134 @@ def test_observed_fill_without_ledger_recovers_after_crash(projection):
     fill_records.persist_strategy_fill(**kwargs)
     assert float(query("SELECT size FROM qd_strategy_positions")[0]["size"]) == 1
     assert len(query("SELECT * FROM qd_strategy_trades")) == 1
+
+
+def test_posted_totals_accumulate_fractional_quantity_and_notional(projection):
+    _, _, _, query = projection
+    query("""INSERT INTO qd_strategy_trades (pending_order_id, amount, price, fee_status)
+        VALUES (1, 0.1, 101, 'actual_zero'), (1, 0.2, 103, 'actual_zero')""")
+
+    assert posted_totals("pending_order_id", 1) == {
+        "quantity": 0.3, "average": 102.33333333333333, "fees": {}, "quote": 0.0,
+    }
+
+
+@pytest.mark.parametrize(("exchange_id", "worker_path"), [("binance", "live"), ("alpaca", "alpaca")])
+@pytest.mark.parametrize(("status", "filled", "posted", "fee_status", "eligible"), [
+    ("filled", "0.4", "0.399999999999999960", "actual", False),
+    ("filled", "10000.00000001", "10000", "actual", False),
+    ("filled", "10000.00000002", "10000", "actual", True),
+    ("cancelled", "0.41", "0.4", "actual", True),
+    ("filled", "0.4", None, "actual", True),
+    ("filled", "0.4", "0.4", "pending", True),
+])
+def test_terminal_fill_reconciliation_uses_ledger_quantity_tolerance(
+    projection, exchange_id, worker_path, status, filled, posted, fee_status, eligible,
+):
+    _, _, _, query = projection
+    query("""UPDATE pending_orders SET exchange_id=%s, exchange_order_id='test-order',
+        status=%s, filled=%s, avg_price=100, updated_at=NOW() - INTERVAL '1 day' WHERE id=1""",
+        (exchange_id, status, filled))
+    if posted is not None:
+        query("""INSERT INTO qd_strategy_trades (pending_order_id, amount, price, fee_status)
+            VALUES (1, %s, 100, %s)""", (posted, fee_status))
+    worker = object.__new__(PendingOrderWorker)
+    worker._stale_processing_sec = 0
+    worker._fee_sync_retry_sec = 60
+    fetch = getattr(worker, f"_fetch_{worker_path}_sent_orders")
+    claim = getattr(worker, f"_claim_{worker_path}_sent_order")
+
+    assert [row["id"] for row in fetch()] == ([1] if eligible else [])
+    claimed = claim(1)
+    if eligible:
+        assert claimed["status"] == "syncing"
+    else:
+        assert claimed is None
+    assert claim(1) is None
+
+
+def test_grid_reconciliation_skips_rounding_without_losing_late_fees(projection):
+    _, _, _, query = projection
+    query("""INSERT INTO qd_grid_resting_orders
+        (id, strategy_id, symbol, purpose, side, price, status, filled_quantity, processed_fill_qty)
+        VALUES (1, 1, 'BTC/USDT', 'entry', 'buy', 100, 'filled', 10000.00000001, 10000),
+               (2, 1, 'BTC/USDT', 'entry', 'buy', 100, 'cancelled', 10000.00000002, 10000),
+               (3, 1, 'BTC/USDT', 'entry', 'buy', 100, 'filled', 1, 1)""")
+    query("""INSERT INTO qd_strategy_trades (grid_order_id, amount, price, fee_status)
+        VALUES (1, 10000, 100, 'actual'), (3, 1, 100, 'pending')""")
+
+    repository = GridRestingOrderRepository()
+
+    assert [row.id for row in repository.list_unprocessed(1)] == [2]
+    assert [row.id for row in repository.list_for_audit(1)] == [2]
+    assert {row.id for row in repository.list_reconciliation()} == {2, 3}
+
+
+def test_live_fetch_bypasses_signal_backlog_and_preserves_priority(projection):
+    _, _, _, query = projection
+    query("""
+        INSERT INTO pending_orders
+            (id, strategy_id, symbol, signal_type, execution_mode, status, idempotency_key)
+        SELECT n, 1, 'BTC/USDT', 'open_long', 'signal', 'pending', 'signal-' || n
+        FROM generate_series(2, 796) AS n
+    """)
+    query("""
+        INSERT INTO pending_orders
+            (id, strategy_id, symbol, signal_type, execution_mode, status, priority, idempotency_key)
+        VALUES
+            (797, 1, 'BTC/USDT', 'open_long', 'live', 'pending', 0, 'live-797'),
+            (798, 1, 'BTC/USDT', 'close_long', ' LIVE ', 'pending', 10, 'live-798'),
+            (799, 1, 'BTC/USDT', 'open_long', NULL, 'pending', 20, 'legacy-799')
+    """)
+    worker = PendingOrderWorker()
+    # Missing credentials share the conservative fallback lane; drain its head first.
+    assert [row["id"] for row in worker._fetch_pending_orders(limit=2, live=True)] == [798]
+    query("UPDATE pending_orders SET status = 'sent' WHERE id = 798")
+    assert [row["id"] for row in worker._fetch_pending_orders(limit=2, live=True)] == [797]
+    assert [row["id"] for row in worker._fetch_pending_orders(limit=2, live=False)] == [799, 2]
+
+
+def test_stale_order_recovery_preserves_work_in_the_other_queue(projection):
+    _, _, _, query = projection
+    query("""
+        INSERT INTO pending_orders
+            (id, strategy_id, symbol, signal_type, execution_mode, status,
+             idempotency_key, client_order_id, updated_at)
+        VALUES
+            (2, 1, 'BTC/USDT', 'open_long', 'signal', 'processing', 'test-2', '', NOW() - interval '1 hour'),
+            (3, 1, 'BTC/USDT', 'open_long', 'live', 'processing', 'test-3', '', NOW() - interval '1 hour'),
+            (4, 1, 'BTC/USDT', 'open_long', 'live', 'processing', 'test-4', 'prepared-4', NOW() - interval '1 hour')
+    """)
+    worker = PendingOrderWorker()
+    worker._stale_processing_sec = 90
+    assert [row["id"] for row in worker._fetch_pending_orders(live=False)] == [2]
+    assert [row["status"] for row in query("SELECT status FROM pending_orders WHERE id >= 3 ORDER BY id")] == [
+        "processing", "processing",
+    ]
+    assert [row["id"] for row in worker._fetch_pending_orders(live=True)] == [3]
+    assert query("SELECT status FROM pending_orders WHERE id = 4")[0]["status"] == "sent"
+
+
+def test_quick_trade_reconciliation_uses_existing_protection_threshold(projection, monkeypatch):
+    from app.services.live_trading import execution_lock
+
+    _, _, _, query = projection
+    query("""INSERT INTO qd_quick_trades
+        (id, user_id, exchange_order_id, status, filled_amount, raw_result)
+        VALUES (1, 1, 'test-1', 'filled', 0.40000000000000002,
+            '{"_quick_trade":{"protection_status":"attached","protected_filled_qty":0.4,"fee_status":"actual"}}'),
+               (2, 1, 'test-2', 'filled', 0.40000002,
+            '{"_quick_trade":{"protection_status":"attached","protected_filled_qty":0.4,"fee_status":"actual"}}'),
+               (3, 1, 'test-3', 'filled', 0.4,
+            '{"_quick_trade":{"protection_status":"attached","protected_filled_qty":0.4,"fee_status":"pending"}}')""")
+    monkeypatch.setattr(execution_lock, "trade_execution_lock", lambda *args, **kwargs: nullcontext())
+    worker = object.__new__(PendingOrderWorker)
+    selected = []
+    monkeypatch.setattr(worker, "_sync_one_quick_trade_order", lambda row: selected.append(row["id"]))
+
+    worker._sync_quick_trade_orders()
+
+    assert selected == [2, 3]
 
 
 def test_late_cumulative_fee_and_rebate_do_not_add_quantity(projection):

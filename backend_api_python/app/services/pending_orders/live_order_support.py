@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from app.services.live_trading.base import LiveTradingError
-from app.services.pending_orders.error_classification import exit_size_rejection_kind
+from app.services.pending_orders.error_classification import exit_retry_rejection_kind, is_forthright_authorization_rejection
 from app.utils.db import get_db_connection
 from app.utils.pnl import calc_notional_value
 from app.utils.logger import get_logger
@@ -208,8 +208,8 @@ class LiveOrderNotifier:
             self._release_exit_failure_notice(notice_claim)
             logger.info("live notify skipped/failed: pending_id=%s, strategy_id=%s, err=%s", self.order_id, self.strategy_id, e)
 
-    def _exit_notice_scope(self, exchange_id: str) -> tuple[int, str]:
-        signal = str(self.payload.get("signal_type") or self.order_row.get("signal_type") or "")
+    def _exit_notice_scope(self, exchange_id: str, *, signal_type: str = "") -> tuple[int, str]:
+        signal = signal_type or str(self.payload.get("signal_type") or self.order_row.get("signal_type") or "")
         if not signal.startswith(("close_", "reduce_")):
             return 0, ""
         scope = [
@@ -224,13 +224,18 @@ class LiveOrderNotifier:
         return 0, f"exit_notice:{digest}:"
 
     def _claim_exit_failure_notice(self, error: str, exchange_id: str) -> tuple[str, str] | None:
-        kind = exit_size_rejection_kind(error)
+        kind = exit_retry_rejection_kind(error)
         run_id, prefix = self._exit_notice_scope(exchange_id)
+        if is_forthright_authorization_rejection(error):
+            kind = "authorization"
+            run_id, prefix = 0, self._authorization_notice_prefix(exchange_id)
         if not kind or not prefix or self.strategy_id <= 0:
             return "", ""
-        # No expiry: a restart or a new timestamp does not make dust tradable.
+        # Retries and restarts do not warrant another identical failure alert.
+        # A successful submission clears the claim so a later incident can alert.
         quantity = float(self.payload.get("amount") or self.order_row.get("amount") or 0)
-        fingerprint = hashlib.sha256(f"{kind}:{quantity:.12g}".encode()).hexdigest()[:32]
+        identity = kind if kind in {"client_unavailable", "authorization"} else f"{kind}:{quantity:.12g}"
+        fingerprint = hashlib.sha256(identity.encode()).hexdigest()[:32]
         key, token = prefix + fingerprint, uuid.uuid4().hex
         try:
             with get_db_connection() as db:
@@ -253,6 +258,15 @@ class LiveOrderNotifier:
             logger.warning("Exit notification deduplication unavailable: strategy=%s", self.strategy_id, exc_info=True)
             return "", ""
 
+    def _authorization_notice_prefix(self, exchange_id: str) -> str:
+        venue = self.resolved_exchange_id or self.order_row.get("exchange_id") or exchange_id or ""
+        credential_id = self.resolved_credential_id or self.order_row.get("credential_id") or self.payload.get("credential_id") or 0
+        if venue != "forthright" or not credential_id:
+            return ""
+        scope = [self.order_row.get("user_id", 0), credential_id, venue]
+        digest = hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()[:32]
+        return f"auth_notice:{digest}:"
+
     def _release_exit_failure_notice(self, claim: tuple[str, str] | None) -> None:
         if not claim or not claim[0]:
             return
@@ -272,17 +286,28 @@ class LiveOrderNotifier:
             logger.warning("Exit notification claim release failed: strategy=%s", self.strategy_id, exc_info=True)
 
     def _clear_exit_failure_notices(self, exchange_id: str) -> None:
-        run_id, prefix = self._exit_notice_scope(exchange_id)
-        if not prefix or self.strategy_id <= 0:
+        signal = str(self.payload.get("signal_type") or self.order_row.get("signal_type") or "")
+        action, _, side = signal.partition("_")
+        if action not in {"open", "add", "reduce", "close"} or side not in {"long", "short"} or self.strategy_id <= 0:
             return
+        # A successful action starts a new failure episode for this leg, even
+        # when a previous close failed and recovery used a reduce (or vice versa).
+        run_id, close_prefix = self._exit_notice_scope(exchange_id, signal_type=f"close_{side}")
+        _, reduce_prefix = self._exit_notice_scope(exchange_id, signal_type=f"reduce_{side}")
         try:
             with get_db_connection() as db:
                 cur = db.cursor()
+                prefixes = [close_prefix + "%", reduce_prefix + "%"]
+                auth_prefix = self._authorization_notice_prefix(exchange_id)
+                if auth_prefix:
+                    prefixes.append(auth_prefix + "%")
+                predicates = " OR ".join("state_key LIKE %s" for _ in prefixes)
                 cur.execute(
-                    """DELETE FROM strategy_runtime_state
-                       WHERE strategy_run_id = %s AND strategy_id = %s AND state_key LIKE %s
-                         AND (state_json->>'order_id')::bigint <= %s""",
-                    (run_id, self.strategy_id, prefix + "%", self.order_id),
+                    f"""DELETE FROM strategy_runtime_state
+                        WHERE strategy_run_id = %s AND strategy_id = %s
+                          AND ({predicates})
+                          AND (state_json->>'order_id')::bigint <= %s""",
+                    (run_id, self.strategy_id, *prefixes, self.order_id),
                 )
                 db.commit()
                 cur.close()

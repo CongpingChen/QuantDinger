@@ -243,6 +243,9 @@ class ExecutionEventRepository:
                     )
             db.commit()
             cur.close()
+        if event_id:
+            from app.services.account_changes import publish_account_change
+            publish_account_change(event.user_id, event.credential_id)
         return event_id or None
 
     def pending(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -597,6 +600,21 @@ class ExecutionEventRepository:
         data.update(credential_id=credential_id, exchange_id=exchange_id, market_type=market_type)
         return data
 
+    def defer_binding_lookup(self, event_id: int, delay_seconds: float) -> None:
+        """Yield a pending slot without marking a projection failure or a fill."""
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                UPDATE qd_execution_events
+                SET next_attempt_at = NOW() + %s * INTERVAL '1 second'
+                WHERE id = %s AND processed_at IS NULL AND next_attempt_at <= NOW()
+                """,
+                (float(delay_seconds), int(event_id)),
+            )
+            db.commit()
+            cur.close()
+
     def mark_processed(self, event_id: int) -> None:
         with get_db_connection() as db:
             cur = db.cursor()
@@ -605,11 +623,16 @@ class ExecutionEventRepository:
                 UPDATE qd_execution_events
                 SET processed_at = NOW(), process_error = ''
                 WHERE id = %s
+                RETURNING user_id, credential_id
                 """,
                 (int(event_id),),
             )
+            owner = cur.fetchone() or {}
             db.commit()
             cur.close()
+        if owner:
+            from app.services.account_changes import publish_account_change
+            publish_account_change(owner.get("user_id"), owner.get("credential_id"))
 
     def mark_failed(self, event_id: int, error: str) -> None:
         with get_db_connection() as db:

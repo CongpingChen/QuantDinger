@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from app.utils.logger import get_logger
+from app.utils.request_priority import request_priority
 
 logger = get_logger(__name__)
 
@@ -35,6 +36,7 @@ def normalize_order_status(status: str, order: Any = None) -> str:
     return status
 
 
+@request_priority()
 def enrich_fill(
     client: Any,
     *,
@@ -72,6 +74,7 @@ def enrich_fill(
                 ord_id=oid,
                 market_type=market,
                 max_wait_sec=max_wait_sec,
+                **({"include_fees": False} if not include_fees else {}),
             )
         elif isinstance(client, GateSpotClient):
             fill_result = client.wait_for_fill(order_id=oid, symbol=sym, max_wait_sec=max_wait_sec)
@@ -229,6 +232,7 @@ def quick_trade_protection_status(
     return "failed", "native_protection_empty_response"
 
 
+@request_priority()
 def attach_quick_trade_protection(
     client: Any,
     *,

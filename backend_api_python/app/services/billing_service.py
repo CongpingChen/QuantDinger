@@ -8,12 +8,13 @@ flows, not in this global usage-metering layer.
 import time
 import re
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Dict, Any, Optional, Tuple
 
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.services.billing_config import FEATURE_NAMES, load_billing_config, load_membership_plans
+from app.services.ai_token_catalog import user_pricing
 
 logger = get_logger(__name__)
 
@@ -60,6 +61,8 @@ class BillingService:
     
     def get_feature_cost(self, feature: str) -> int:
         """Return feature credit cost; 0 means free."""
+        if feature.startswith('ai_'):
+            raise BillingError('ai_requires_token_meter')
         config = self.get_billing_config()
         cost_key = f'cost_{feature}'
         return config.get(cost_key, 0)
@@ -125,7 +128,7 @@ class BillingService:
                 cur = db.cursor()
                 self._seed_default_plans(cur)
                 sql = """
-                    SELECT code, name, description, price_usd, duration_days,
+                    SELECT code, name, description, price_usd, duration_days, product_type,
                            credits_once, credits_monthly, strategy_limit, referral_eligible,
                            is_lifetime, is_active,
                            is_popular, sort_order, stripe_price_id
@@ -143,6 +146,13 @@ class BillingService:
             logger.warning("Falling back to legacy membership plans: %s", exc)
             return load_membership_plans()
 
+    @staticmethod
+    def _lock_plan_catalogue(cur):
+        # Serialize catalogue changes, including the first insert, without blocking readers.
+        cur.execute("LOCK TABLE qd_billing_plans IN SHARE ROW EXCLUSIVE MODE")
+        cur.execute("SELECT code, product_type, is_active FROM qd_billing_plans")
+        return {row["code"]: row for row in cur.fetchall()}
+
     def save_membership_plans(self, items) -> Tuple[bool, str, Dict[str, Any]]:
         """Upsert plans and deactivate omitted records. Intended for the admin UI."""
         if not isinstance(items, list) or not items:
@@ -155,12 +165,22 @@ class BillingService:
             if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", code) or code in seen:
                 return False, "invalid_or_duplicate_plan_code", {}
             seen.add(code)
+            product_type = str(raw.get("product_type") or "membership")
+            if product_type not in ("membership", "credits") or code == "credits_custom":
+                return False, "invalid_product_type", {}
             try:
+                price = Decimal(str(raw.get("price_usd") or 0))
+                if not price.is_finite() or price < 0 or price >= 10_000_000_000:
+                    return False, "invalid_plan_values", {}
+                price = price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if price >= 10_000_000_000:
+                    return False, "invalid_plan_values", {}
                 row = {
                     "code": code,
+                    "product_type": product_type,
                     "name": str(raw.get("name") or code).strip()[:120],
                     "description": str(raw.get("description") or "").strip()[:500],
-                    "price_usd": max(0.0, float(raw.get("price_usd") or 0)),
+                    "price_usd": price,
                     "duration_days": max(0, int(raw.get("duration_days") or 0)),
                     "credits_once": max(0, int(raw.get("credits_once") or 0)),
                     "credits_monthly": max(0, int(raw.get("credits_monthly") or 0)),
@@ -172,11 +192,17 @@ class BillingService:
                     "sort_order": int(raw.get("sort_order") or 0),
                     "stripe_price_id": str(raw.get("stripe_price_id") or "").strip()[:255],
                 }
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, InvalidOperation, OverflowError):
+                return False, "invalid_plan_values", {}
+            if any(isinstance(v, int) and not -(2**31) <= v < 2**31 for v in row.values()):
                 return False, "invalid_plan_values", {}
             if row["is_active"] and row["price_usd"] <= 0:
                 return False, "active_plan_price_must_be_positive", {}
-            if not row["is_lifetime"] and row["duration_days"] <= 0:
+            if product_type == "credits":
+                if row["credits_once"] <= 0:
+                    return False, "credits_required_for_topup", {}
+                row.update(duration_days=0, credits_monthly=0, strategy_limit=0, is_lifetime=False)
+            if product_type == "membership" and not row["is_lifetime"] and row["duration_days"] <= 0:
                 return False, "duration_required_for_fixed_term_plan", {}
             normalized.append(row)
         if not any(row["is_active"] for row in normalized):
@@ -185,16 +211,29 @@ class BillingService:
         try:
             with get_db_connection() as db:
                 cur = db.cursor()
+                catalogue = self._lock_plan_catalogue(cur)
                 for row in normalized:
+                    existing = catalogue.get(row["code"])
+                    if existing and (existing.get("product_type") or "membership") != row["product_type"]:
+                        cur.execute(
+                            """SELECT COUNT(*) AS count FROM (
+                                SELECT id FROM qd_users WHERE vip_plan=?
+                                UNION ALL SELECT id FROM qd_stripe_orders WHERE plan=? AND purchase_snapshot IS NULL AND status='pending'
+                                UNION ALL SELECT id FROM qd_usdt_orders WHERE plan=? AND purchase_snapshot IS NULL AND status IN ('pending','paid')
+                            ) AS used_plans""", (row["code"], row["code"], row["code"]))
+                        if int((cur.fetchone() or {}).get("count") or 0):
+                            db.rollback()
+                            cur.close()
+                            return False, "plan_type_in_use", {}
                     cur.execute(
                         """
                         INSERT INTO qd_billing_plans
-                          (code, name, description, price_usd, duration_days,
+                          (code, name, description, price_usd, duration_days, product_type,
                            credits_once, credits_monthly, strategy_limit, referral_eligible,
                            is_lifetime, is_active, is_popular, sort_order, stripe_price_id, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
                         ON CONFLICT (code) DO UPDATE SET
-                          name=EXCLUDED.name, description=EXCLUDED.description,
+                          name=EXCLUDED.name, description=EXCLUDED.description, product_type=EXCLUDED.product_type,
                           price_usd=EXCLUDED.price_usd, duration_days=EXCLUDED.duration_days,
                           credits_once=EXCLUDED.credits_once, credits_monthly=EXCLUDED.credits_monthly,
                           strategy_limit=EXCLUDED.strategy_limit, referral_eligible=EXCLUDED.referral_eligible,
@@ -203,7 +242,7 @@ class BillingService:
                           stripe_price_id=EXCLUDED.stripe_price_id, updated_at=NOW()
                         """,
                         tuple(row[k] for k in (
-                            "code", "name", "description", "price_usd", "duration_days",
+                            "code", "name", "description", "price_usd", "duration_days", "product_type",
                             "credits_once", "credits_monthly", "strategy_limit", "referral_eligible",
                             "is_lifetime", "is_active",
                             "is_popular", "sort_order", "stripe_price_id",
@@ -229,18 +268,16 @@ class BillingService:
         try:
             with get_db_connection() as db:
                 cur = db.cursor()
-                cur.execute("SELECT code, is_active FROM qd_billing_plans WHERE code=? FOR UPDATE", (code,))
-                plan = cur.fetchone() or {}
+                catalogue = self._lock_plan_catalogue(cur)
+                plan = catalogue.get(code)
                 if not plan:
                     db.rollback()
                     cur.close()
                     return False, "plan_not_found", {}
-                if bool(plan.get("is_active")):
-                    cur.execute("SELECT COUNT(*) AS count FROM qd_billing_plans WHERE is_active=TRUE AND code<>?", (code,))
-                    if int((cur.fetchone() or {}).get("count") or 0) < 1:
-                        db.rollback()
-                        cur.close()
-                        return False, "cannot_delete_last_active_plan", {}
+                if plan["is_active"] and not any(p["is_active"] for k, p in catalogue.items() if k != code):
+                    db.rollback()
+                    cur.close()
+                    return False, "cannot_delete_last_active_plan", {}
                 cur.execute("DELETE FROM qd_billing_plans WHERE code=?", (code,))
                 db.commit()
                 cur.close()
@@ -253,6 +290,7 @@ class BillingService:
     def _serialize_plan(row: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "plan": str(row.get("code") or ""),
+            "product_type": row.get("product_type") or "membership",
             "code": str(row.get("code") or ""),
             "name": row.get("name") or row.get("code") or "",
             "description": row.get("description") or "",
@@ -260,7 +298,7 @@ class BillingService:
             "duration_days": int(row.get("duration_days") or 0),
             "credits_once": int(row.get("credits_once") or 0),
             "credits_monthly": int(row.get("credits_monthly") or 0),
-            "strategy_limit": max(1, int(row.get("strategy_limit") or 10)),
+            "strategy_limit": 0 if row.get("product_type") == "credits" else max(1, int(row.get("strategy_limit") or 10)),
             "referral_eligible": bool(row.get("referral_eligible")),
             "is_lifetime": bool(row.get("is_lifetime")),
             "is_active": bool(row.get("is_active", True)),
@@ -272,6 +310,8 @@ class BillingService:
     def _seed_default_plans(self, cur) -> None:
         cur.execute("SELECT COUNT(*) AS count FROM qd_billing_plans")
         if int((cur.fetchone() or {}).get("count") or 0) > 0:
+            return
+        if self._lock_plan_catalogue(cur):
             return
         for code, plan in load_membership_plans().items():
             cur.execute(
@@ -297,6 +337,7 @@ class BillingService:
         *,
         record_membership_order: bool = True,
         fulfillment_ref: str = "",
+        plan_snapshot: Optional[dict] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Activate membership (VIP dates + bonus credits).
@@ -305,7 +346,7 @@ class BillingService:
         USDT checkout sets it False so only ``qd_usdt_orders`` represents paid orders.
         """
         plan = (plan or "").strip().lower()
-        plans = self.get_membership_plans()
+        plans = {plan: plan_snapshot} if plan_snapshot else self.get_membership_plans()
         if plan not in plans:
             return False, "invalid_plan", {}
 
@@ -327,6 +368,21 @@ class BillingService:
                         cur.close()
                         return True, "already_fulfilled", {"plan": plan, "already_fulfilled": True}
 
+                selected = plans[plan]
+                if selected.get("product_type") == "credits":
+                    credits = Decimal(str(selected.get("credits_once") or 0))
+                    if not credits.is_finite() or credits <= 0 or not fulfillment_ref:
+                        raise ValueError("invalid_credit_fulfillment")
+                    self._add_credits_in_tx(cur, user_id, credits, action="credits_topup",
+                                            remark=f"Credit top-up ({plan})", reference_id=fulfillment_ref)
+                    if selected.get("referral_eligible"):
+                        from app.services.referral_reward_service import get_referral_reward_service
+                        get_referral_reward_service().award_membership_rewards(
+                            cur, buyer_id=int(user_id), plan=selected, source_ref=fulfillment_ref)
+                    db.commit()
+                    cur.close()
+                    return True, "success", {"plan": plan, "product_type": "credits", "credits_added": float(credits)}
+
                 now = datetime.now(timezone.utc)
 
                 # Read current VIP state to support
@@ -334,7 +390,7 @@ class BillingService:
                 #   (b) lifetime members buying monthly/yearly as a pure
                 #       credit top-up without losing their lifetime status.
                 cur.execute(
-                    "SELECT vip_expires_at, vip_plan, vip_is_lifetime FROM qd_users WHERE id = ?",
+                    "SELECT vip_expires_at, vip_plan, vip_is_lifetime FROM qd_users WHERE id = ? FOR UPDATE",
                     (user_id,),
                 )
                 row = cur.fetchone() or {}
@@ -492,23 +548,22 @@ class BillingService:
 
     def _add_credits_in_tx(self, cur, user_id: int, amount: int, action: str, remark: str, reference_id: str = ''):
         """Add credits within an existing DB transaction and write qd_credits_log."""
-        try:
-            cur.execute("SELECT credits FROM qd_users WHERE id = ?", (user_id,))
-            row = cur.fetchone() or {}
-            credits = Decimal(str(row.get("credits", 0) or 0))
-            new_balance = credits + Decimal(str(amount))
+        cur.execute(
+            "UPDATE qd_users SET credits = COALESCE(credits, 0) + ?, updated_at = NOW() WHERE id = ? RETURNING credits",
+            (amount, user_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise ValueError("user_not_found")
+        cur.execute(
+            """
+            INSERT INTO qd_credits_log
+              (user_id, action, amount, balance_after, remark, operator_id, reference_id, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, NOW())
+            """,
+            (user_id, action, amount, row["credits"], remark, reference_id),
+        )
 
-            cur.execute("UPDATE qd_users SET credits = ?, updated_at = NOW() WHERE id = ?", (float(new_balance), user_id))
-            cur.execute(
-                """
-                INSERT INTO qd_credits_log
-                  (user_id, action, amount, balance_after, remark, operator_id, reference_id, created_at)
-                VALUES (?, ?, ?, ?, ?, NULL, ?, NOW())
-                """,
-                (user_id, action, amount, float(new_balance), remark, reference_id),
-            )
-        except Exception as e:
-            logger.debug(f"_add_credits_in_tx failed: {e}", exc_info=True)
 
     def _grant_lifetime_monthly_credits_best_effort(self, cur, user_id: int):
         """Grant lifetime monthly credits if due (best-effort)."""
@@ -894,7 +949,7 @@ class BillingService:
                     SELECT id, action, amount, balance_after, feature, reference_id, remark, created_at
                     FROM qd_credits_log
                     WHERE user_id = ?
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, id DESC
                     LIMIT ? OFFSET ?
                     """,
                     (user_id, page_size, offset)
@@ -922,9 +977,9 @@ class BillingService:
                     'page_size': page_size,
                     'total_pages': (total + page_size - 1) // page_size
                 }
-        except Exception as e:
-            logger.error(f"get_credits_log failed: {e}")
-            return {'items': [], 'total': 0, 'page': 1, 'page_size': page_size, 'total_pages': 0}
+        except Exception:
+            logger.exception('get_credits_log failed')
+            raise
     
     def get_user_billing_info(self, user_id: int) -> Dict[str, Any]:
         """Return billing and membership snapshot for frontend display.
@@ -959,14 +1014,9 @@ class BillingService:
             'is_lifetime': is_lifetime,
             'vip_expires_at': vip_expires_at.isoformat() if vip_expires_at else None,
             'billing_enabled': config.get('enabled', False),
+            'ai_billing': user_pricing(user_id),
             'feature_costs': {
                 'backtest': config.get('cost_backtest', 30),
-                'ai_review': config.get('cost_ai_review', 10),
-                'ai_analysis': config.get('cost_ai_analysis', 0),
-                'ai_code_gen': config.get('cost_ai_code_gen', 0),
-                'ai_copilot_chat': config.get('cost_ai_copilot_chat', 0),
-                'ai_copilot_image': config.get('cost_ai_copilot_image', 0),
-                'ai_decision_filter': config.get('cost_ai_decision_filter', 0),
             }
         }
 

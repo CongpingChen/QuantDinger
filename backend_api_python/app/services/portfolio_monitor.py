@@ -9,7 +9,6 @@ import json
 import os
 import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
@@ -18,7 +17,6 @@ from app.utils.logger import get_logger
 from app.services.fast_analysis import get_fast_analysis_service
 from app.services.signal_notifier import SignalNotifier
 from app.services.kline import KlineService
-from app.services.billing_service import get_billing_service
 from app.services.portfolio_monitor_i18n import get_alert_message, get_alert_title
 from app.services.portfolio_monitor_notifications import resolve_notification_delivery
 from app.services.portfolio_monitor_report import (
@@ -244,6 +242,23 @@ def _bump_monitor_schedule(
         logger.error(f"_bump_monitor_schedule failed for monitor #{monitor_id}: {e}")
 
 
+def _monitor_equities(rows):
+    from app.services.market.equity_quotes import EQUITIES
+    from app.services.portfolio.pricing import fetch_price_map
+
+    return fetch_price_map((r["market"], r.get("symbol")) for r in rows if r.get("market") in EQUITIES)
+
+
+def _monitor_price(service, prices, market, symbol):
+    from app.services.market.equity_quotes import EQUITIES
+
+    if market in EQUITIES:
+        quote = prices.get(f"{market}:{symbol}") or {}
+    else:
+        quote = service.get_realtime_price(market, symbol)
+    return 0 if quote.get("stale") else float(quote.get("price") or 0)
+
+
 def _get_positions_for_monitor(position_ids: List[int] = None, user_id: int = None) -> List[Dict[str, Any]]:
     """Get positions, optionally filtered by IDs and user_id."""
     try:
@@ -275,6 +290,9 @@ def _get_positions_for_monitor(position_ids: List[int] = None, user_id: int = No
             cur.close()
 
         positions = []
+        from app.services.market.entitlements import market_owner
+        with market_owner(effective_user_id):
+            prices = _monitor_equities(rows)
         for row in rows:
             market = row.get('market')
             symbol = row.get('symbol')
@@ -283,13 +301,14 @@ def _get_positions_for_monitor(position_ids: List[int] = None, user_id: int = No
             side = row.get('side') or 'long'
             group_name = row.get('group_name')
             
-            # Get current price (use realtime price API)
-            current_price = 0
             try:
-                price_data = kline_service.get_realtime_price(market, symbol)
-                current_price = float(price_data.get('price') or 0)
+                with market_owner(effective_user_id):
+                    current_price = _monitor_price(kline_service, prices, market, symbol)
             except Exception:
-                pass
+                current_price = 0
+            if not current_price > 0:
+                logger.warning("Skipping unpriced position in monitor (%s)", market)
+                continue
             
             # Calculate PnL
             if side == 'long':
@@ -369,13 +388,14 @@ def _analyze_single_position(pos: Dict[str, Any], language: str, user_id: int = 
             'sentiment_score': scores.get('sentiment', 50),
             'key_reasons': analysis_result.get('reasons', []),
             'professional_report': analysis_result.get('professional_report'),
-            'error': analysis_result.get('error')
+            'ai_usage': analysis_result.get('ai_usage'),
+            'error': 'analysis_failed' if analysis_result.get('error') else None,
         }
         logger.info(f"Fast analysis completed for {market}:{symbol}: {analysis_result.get('decision', 'N/A')}")
         return result
-    except Exception as e:
-        logger.error(f"Failed to analyze {market}:{symbol}: {e}")
-        return {'market': market, 'symbol': symbol, 'name': name, 'error': str(e)}
+    except Exception:
+        logger.exception("Portfolio position analysis failed")
+        return {'market': market, 'symbol': symbol, 'name': name, 'error': 'analysis_failed'}
 
 
 def _run_ai_analysis(positions: List[Dict[str, Any]], config: Dict[str, Any], user_id: int = None) -> Dict[str, Any]:
@@ -411,11 +431,12 @@ def _run_ai_analysis(positions: List[Dict[str, Any]], config: Dict[str, Any], us
                 idx = future_to_idx[future]
                 try:
                     unique_analyses[idx] = future.result()
-                except Exception as e:
+                except Exception:
+                    logger.exception("Portfolio analysis worker failed")
                     pos = unique_positions[idx]
                     unique_analyses[idx] = {
                         'market': pos.get('market'), 'symbol': pos.get('symbol'),
-                        'name': pos.get('name') or pos.get('symbol'), 'error': str(e)
+                        'name': pos.get('name') or pos.get('symbol'), 'error': 'analysis_failed',
                     }
 
         # Map back: each position gets its own copy with position-specific P&L.
@@ -479,10 +500,9 @@ def _run_ai_analysis(positions: List[Dict[str, Any]], config: Dict[str, Any], us
             'timestamp': _now_ts()
         }
 
-    except Exception as e:
-        logger.error(f"_run_ai_analysis failed: {e}")
-        logger.error(traceback.format_exc())
-        return {'success': False, 'error': str(e), 'timestamp': _now_ts()}
+    except Exception:
+        logger.exception("Portfolio analysis failed")
+        return {'success': False, 'error': 'analysis_failed', 'timestamp': _now_ts()}
 
 
 def _build_comprehensive_report(
@@ -768,7 +788,7 @@ def _build_html_report(
                             </div>
                         </div>
                     </div>
-                    <div class="qd-error">{texts['analysis_failed']}: {pa.get('error')}</div>
+                    <div class="qd-error">{texts['analysis_failed']}</div>
                 </div>
             '''
             continue
@@ -1498,38 +1518,6 @@ def run_single_monitor(
             _bump_monitor_schedule(monitor_id, interval_minutes, skip_result, skipped=True)
             return skip_result
 
-        # Billing check before running monitor analysis.
-        billing = get_billing_service()
-        symbol_count = len(positions)
-        per_symbol_cost = billing.get_feature_cost('ai_analysis')
-        total_cost = per_symbol_cost * symbol_count
-
-        if total_cost > 0 and billing.is_billing_enabled():
-            user_credits = billing.get_user_credits(monitor_user_id)
-            if user_credits < total_cost:
-                logger.warning(
-                    f"Monitor #{monitor_id} skipped: insufficient credits "
-                    f"({user_credits} < {total_cost} for {symbol_count} symbols)"
-                )
-                skip_result = {
-                    'success': False,
-                    'error': f'Insufficient credits: need {total_cost}, have {user_credits}',
-                    'skipped': True,
-                    'timestamp': _now_ts(),
-                }
-                _bump_monitor_schedule(monitor_id, interval_minutes, skip_result, skipped=True)
-                return skip_result
-            for i in range(symbol_count):
-                pos = positions[i]
-                ok, msg = billing.check_and_consume(
-                    user_id=monitor_user_id,
-                    feature='ai_analysis',
-                    reference_id=f"monitor_{monitor_id}_{pos.get('symbol', '')}"
-                )
-                if not ok:
-                    logger.warning(f"Monitor #{monitor_id} billing failed at symbol #{i+1}: {msg}")
-                    break
-
         if monitor_type == 'ai':
             result = _run_ai_analysis(positions, config, user_id=monitor_user_id)
         else:
@@ -1570,10 +1558,9 @@ def run_single_monitor(
             )
 
         return result
-    except Exception as e:
-        logger.error(f"run_single_monitor failed: {e}")
-        logger.error(traceback.format_exc())
-        return {'success': False, 'error': str(e)}
+    except Exception:
+        logger.exception("Portfolio monitor execution failed")
+        return {'success': False, 'error': 'monitor_execution_failed'}
 
 
 def _check_position_alerts():
@@ -1611,7 +1598,40 @@ def _check_position_alerts():
                 MAX_ALERTS_PER_MONITOR_TICK,
             )
         
+        eligible = []
         for alert in alerts:
+            try:
+                if alert.get("is_triggered"):
+                    interval = int(alert.get("repeat_interval") or 0)
+                    last = alert.get("last_triggered_at")
+                    if interval <= 0 or not last:
+                        continue
+                    if last.tzinfo is None:
+                        last = last.replace(tzinfo=timezone.utc)
+                    if (now - last).total_seconds() < interval:
+                        continue
+                eligible.append(alert)
+            except (AttributeError, TypeError, ValueError):
+                logger.warning("Invalid position alert schedule for %s", alert.get("id"))
+
+        from app.services.market.entitlements import market_owner, binding
+        groups, owners = {}, {}
+        for alert in eligible:
+            owner = int(alert.get("user_id") or 0)
+            groups.setdefault(owner, []).append(alert)
+        batches = {}
+        for owner, rows in groups.items():
+            with market_owner(owner):
+                for row in rows:
+                    key = (owner, row.get("market"))
+                    if key not in owners:
+                        owners[key] = owner if binding(key[1]) else None
+                    batches.setdefault(owners[key], []).append(row)
+        prices_by_owner = {}
+        for owner, rows in batches.items():
+            with market_owner(owner):
+                prices_by_owner[owner] = _monitor_equities(rows)
+        for alert in eligible:
             try:
                 alert_id = alert.get('id')
                 alert_user_id = int(alert.get('user_id') or 1)
@@ -1619,33 +1639,18 @@ def _check_position_alerts():
                 threshold = float(alert.get('threshold') or 0)
                 market = alert.get('market')
                 symbol = alert.get('symbol')
-                is_triggered = bool(alert.get('is_triggered'))
-                last_triggered_at = alert.get('last_triggered_at')  # datetime or None
-                repeat_interval = int(alert.get('repeat_interval') or 0)
                 notification_config = safe_json_loads(alert.get('notification_config'), {})
-                
-                # Check if we can trigger (not triggered yet, or repeat interval passed)
-                can_trigger = not is_triggered
-                if is_triggered and repeat_interval > 0 and last_triggered_at:
-                    # Convert last_triggered_at to timezone-aware if needed
-                    if last_triggered_at.tzinfo is None:
-                        last_triggered_at = last_triggered_at.replace(tzinfo=timezone.utc)
-                    elapsed_seconds = (now - last_triggered_at).total_seconds()
-                    if elapsed_seconds >= repeat_interval:
-                        can_trigger = True
-                
-                if not can_trigger:
-                    continue
-                
+
                 # Get current price (use realtime price API)
                 current_price = 0
                 try:
-                    price_key = f"{str(market or '').strip().lower()}:{str(symbol or '').strip().upper()}"
+                    scope = owners.get((alert_user_id, market))
+                    price_key = f"{scope}:{str(market or '').strip().lower()}:{str(symbol or '').strip().upper()}"
                     if price_key in price_cache:
                         current_price = price_cache[price_key]
                     else:
-                        price_data = kline_service.get_realtime_price(market, symbol)
-                        current_price = float(price_data.get('price') or 0)
+                        with market_owner(scope):
+                            current_price = _monitor_price(kline_service, prices_by_owner[scope], market, symbol)
                         price_cache[price_key] = current_price
                 except Exception:
                     price_cache[price_key] = 0
@@ -1932,6 +1937,8 @@ def start_monitor_service():
     _stop_event.clear()
     _monitor_thread = threading.Thread(target=_monitor_loop, daemon=True, name="PortfolioMonitor")
     _monitor_thread.start()
+    from app.services.asset_overview.scheduler import start
+    start(_stop_event)
     logger.info("Portfolio monitor service started")
 
 

@@ -1,19 +1,20 @@
-"""
-数据源工厂
-根据市场类型返回对应的数据源
-"""
+"""Select a market data adapter for the requested market."""
 import os
 import threading
 import time
 from typing import Dict, List, Any, Optional
 
 from app.data_sources.base import BaseDataSource, filter_closed_klines
+from app.observability.market import market_read
+from app.services.market_scheduler import market_scheduler
 from app.data_sources.errors import (
     MarketDataFailure,
+    MarketDataUnavailableError,
     UnsupportedMarketError,
     classify_market_data_failure,
 )
 from app.utils.logger import get_logger
+from app.utils.request_priority import Priority, current_priority
 from app.utils.resource_guard import (
     ResourceExhaustedError,
     assert_fd_available,
@@ -73,9 +74,9 @@ _MARKET_ALIASES: Dict[str, str] = {
 
 
 class DataSourceFactory:
-    """
-    数据源工厂。
-    K 线 / 报价 使用哪个接口完全由调用方传入的 market（与自选分类一致）决定，不做根据 symbol 字符串的推断。
+    """Route bar and quote requests by the explicit market supplied by the caller.
+
+    Never infer the market from the symbol. Different markets can share a ticker.
     """
     
     _sources: Dict[str, BaseDataSource] = {}
@@ -84,7 +85,7 @@ class DataSourceFactory:
     _noise_interval_sec = _env_positive_int("LOG_DEDUPE_INTERVAL_SEC", 60)
     
     # Markets that pass through normalize_market unchanged.
-    _CANONICAL_MARKETS = ("Crypto", "Forex", "Futures", "USStock", "CNStock", "HKStock", "MOEX")
+    CANONICAL_MARKETS = ("Crypto", "Forex", "Futures", "USStock", "CNStock", "HKStock", "MOEX")
 
     @classmethod
     def _log_limited(cls, level: str, key: str, message: str, *args: Any) -> None:
@@ -123,7 +124,7 @@ class DataSourceFactory:
             )
             return "Crypto"
         raw = str(market).strip()
-        if raw in cls._CANONICAL_MARKETS:
+        if raw in cls.CANONICAL_MARKETS:
             return raw
         key = raw.lower().replace(" ", "").replace("-", "_")
         if key in _MARKET_ALIASES:
@@ -139,15 +140,7 @@ class DataSourceFactory:
 
     @classmethod
     def get_source(cls, market: str) -> BaseDataSource:
-        """
-        获取指定市场的数据源
-        
-        Args:
-            market: 市场类型 (Crypto, USStock, Forex, Futures)
-            
-        Returns:
-            数据源实例
-        """
+        """Return the adapter registered for the requested market."""
         market = cls.normalize_market(market or "")
         if market not in cls._sources:
             cls._sources[market] = cls._create_source(market)
@@ -182,7 +175,7 @@ class DataSourceFactory:
     
     @classmethod
     def _create_source(cls, market: str) -> BaseDataSource:
-        """创建数据源实例"""
+        """Create an adapter for a supported market."""
         if market == 'Crypto':
             from app.data_sources.crypto import CryptoDataSource
             return CryptoDataSource()
@@ -220,21 +213,11 @@ class DataSourceFactory:
         market_type: Optional[str] = None,
         closed_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        """
-        获取K线数据的便捷方法
-        
-        Args:
-            market: 市场类型
-            symbol: 交易对/股票代码
-            timeframe: 时间周期
-            limit: 数据条数
-            before_time: 获取此时间之前的数据
-            after_time: 可选，Unix 秒，K 线 time 需 >= 此值（回测左边界）
-            exchange_id: 加密货币运行中策略 — 与策略绑定的交易所 (binance/okx/...)
-            market_type: 加密货币运行中策略 — spot 或 swap
-            
-        Returns:
-            K线数据列表
+        """Return bars for a symbol and timeframe, up to the requested limit.
+
+        The before_time cutoff is exclusive. The optional after_time lower bound
+        is inclusive and expressed in Unix seconds. For crypto strategies, pass
+        the bound exchange_id and the spot or swap market_type.
         """
         rows, _failure = cls.get_kline_with_diagnostics(
             market=market,
@@ -270,7 +253,19 @@ class DataSourceFactory:
             source = cls._resolve_source(m, exchange_id=exchange_id, market_type=market_type)
             from app.data_sources.crypto import CryptoDataSource
             candle_options = {"closed_only": True} if closed_only and isinstance(source, CryptoDataSource) else {}
-            klines = source.get_kline(symbol, timeframe, limit, before_time, after_time, **candle_options)
+
+            def fetch():
+                rows = market_read(
+                    exchange_id or m, "kline",
+                    lambda: source.get_kline(symbol, timeframe, limit, before_time, after_time, **candle_options),
+                )
+                diagnostic = getattr(source, "get_last_failure", None)
+                return rows, diagnostic() if not rows and callable(diagnostic) else None
+
+            klines, failure = market_scheduler.read(
+                m, "kline", (symbol, timeframe, limit, before_time, after_time, closed_only), fetch,
+                venue=exchange_id, product=market_type,
+            )
 
             if closed_only:
                 if m in {"USStock", "HKStock"}:
@@ -280,11 +275,7 @@ class DataSourceFactory:
                     klines = filter_closed_klines(klines, timeframe)
 
             klines.sort(key=lambda x: x['time'])
-            failure = None
             if not klines:
-                get_last_failure = getattr(source, "get_last_failure", None)
-                if callable(get_last_failure):
-                    failure = get_last_failure()
                 if failure is None:
                     failure = classify_market_data_failure(
                         "Exchange returned no K-line rows",
@@ -339,10 +330,13 @@ class DataSourceFactory:
         market_type: Optional[str] = None,
     ) -> BaseDataSource:
         """Pick data source; crypto live strategies may scope to execution exchange."""
-        ex = (exchange_id or "").strip().lower()
-        mt = (market_type or "").strip().lower()
-        if mt in ("futures", "future", "perp", "perpetual"):
-            mt = "swap"
+        from app.services.market_data_service import market_data
+
+        return market_data.resolve(market, exchange_id, market_type, cls._native_source)
+
+    @classmethod
+    def _native_source(cls, route):
+        market, ex, mt = route.market, route.venue, route.product
         if market == "Crypto" and ex:
             from app.data_sources.crypto import CryptoDataSource
 
@@ -355,28 +349,16 @@ class DataSourceFactory:
 
     @classmethod
     def get_ticker(cls, market: str, symbol: str, exchange_id: Optional[str] = None, market_type: Optional[str] = None) -> Dict[str, Any]:
-        """
-        获取实时报价的便捷方法
-        
-        Args:
-            market: 市场类型
-            symbol: 交易对/股票代码
-            exchange_id: 加密货币运行中策略 — 与策略绑定的交易所
-            market_type: 加密货币运行中策略 — spot 或 swap
-            
-        Returns:
-            实时报价数据: {
-                'last': 最新价,
-                'change': 涨跌额,
-                'changePercent': 涨跌幅,
-                ...
-            }
+        """Return the latest price, absolute change and percentage change.
+
+        For crypto strategies, pass the bound exchange_id and the spot or swap
+        market_type to keep quotes consistent with execution.
         """
         m = cls.normalize_market(market or "")
         try:
             assert_fd_available(f"market-data ticker {m}:{symbol}")
             source = cls._resolve_source(m, exchange_id=exchange_id, market_type=market_type)
-            return source.get_ticker(symbol)
+            return cls._scheduled_ticker(m, symbol, source, exchange_id, market_type)
         except ResourceExhaustedError as e:
             cls._log_limited(
                 "error",
@@ -409,6 +391,14 @@ class DataSourceFactory:
             )
             return {'last': 0, 'symbol': symbol}
 
+    @staticmethod
+    def _scheduled_ticker(market, symbol, source, venue, product):
+        return market_scheduler.read(
+            market, "ticker", symbol,
+            lambda: market_read(venue or market, "ticker", lambda: source.get_ticker(symbol)),
+            venue=venue, product=product,
+        )
+
     @classmethod
     def get_tickers(
         cls,
@@ -427,28 +417,53 @@ class DataSourceFactory:
             return {}
         m = cls.normalize_market(market or "")
         try:
-            source = cls._resolve_source(
-                m,
-                exchange_id=exchange_id,
-                market_type=market_type,
-            )
+            assert_fd_available(f"market-data batch {m}")
+            source = cls._resolve_source(m, exchange_id=exchange_id, market_type=market_type)
             batch_fetch = getattr(source, "get_tickers", None)
             if callable(batch_fetch):
-                return dict(batch_fetch(normalized_symbols) or {})
+                try:
+                    timeout = 15.0
+                    budget = getattr(type(source), "batch_wait_seconds", None)
+                    if current_priority() == Priority.LIVE_DATA and callable(budget):
+                        timeout = min(30.0, max(timeout, budget(len(normalized_symbols))))
+                    return market_scheduler.read(
+                        m, "batch", tuple(sorted(normalized_symbols)),
+                        lambda: market_read(
+                            exchange_id or m, "batch", lambda: dict(batch_fetch(normalized_symbols) or {}),
+                            expected=len(normalized_symbols),
+                        ),
+                        venue=exchange_id, product=market_type, timeout=timeout,
+                    )
+                except NotImplementedError:
+                    pass
         except Exception as exc:
-            cls._log_limited(
-                "warning",
-                f"ticker-batch:{m}:{type(exc).__name__}:{str(exc)[:160]}",
-                "Batch ticker fetch failed for %s: %s",
-                m,
-                exc,
-            )
-        return {
-            symbol: cls.get_ticker(
-                m,
-                symbol,
-                exchange_id=exchange_id,
-                market_type=market_type,
-            )
-            for symbol in normalized_symbols
-        }
+            # A failed batch must not become one retry per symbol.
+            cls._report_batch_error(m, exc)
+            return {}
+
+        quotes = {}
+        for symbol in normalized_symbols:
+            try:
+                assert_fd_available(f"market-data ticker {m}:{symbol}")
+                quotes[symbol] = cls._scheduled_ticker(m, symbol, source, exchange_id, market_type)
+            except Exception as exc:
+                if cls._report_batch_error(m, exc):
+                    break
+                quotes[symbol] = {"last": 0, "symbol": symbol}
+        return quotes
+
+    @classmethod
+    def _report_batch_error(cls, market: str, exc: Exception) -> bool:
+        """Return whether the source is unavailable for the remaining symbols."""
+        failure = exc.failure if isinstance(exc, MarketDataUnavailableError) else classify_market_data_failure(exc)
+        exhausted = is_fd_exhaustion(exc)
+        if exhausted:
+            mark_fd_exhausted(exc)
+        cls._log_limited(
+            "warning", f"ticker-batch:{market}:{failure.code}:{type(exc).__name__}",
+            "Quote fetch failed for %s: %s (%s)", market, failure.code, type(exc).__name__,
+        )
+        return (
+            exhausted or isinstance(exc, (ResourceExhaustedError, TimeoutError, ConnectionError, NotImplementedError))
+            or failure.code in {"exchange_unavailable", "proxy_failure", "rate_limited", "region_restricted"}
+        )

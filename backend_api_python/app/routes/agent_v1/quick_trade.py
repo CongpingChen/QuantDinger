@@ -1,23 +1,12 @@
-"""Trading (class T) — paper-only by default, hard-gated for live execution.
-
-Live execution from agents requires *all* of the following:
-  1. Token has scope `T`.
-  2. Token has `paper_only=false` (operator must flip explicitly).
-  3. Global live execution is enabled with `LIVE_TRADING_ENABLED=true`.
-  4. Agent live execution is enabled with `AGENT_LIVE_TRADING_ENABLED=true`.
-
-Until live is unlocked, this endpoint records orders to `qd_agent_paper_orders`
-using the latest market price as the simulated fill — so AI workflows can
-exercise the round trip without ever touching exchange credentials.
-"""
+"""Paper tokens use the local ledger. Live tokens require both trading switches."""
 from __future__ import annotations
 
-import os
 import math
 import time
 import uuid
 from typing import Any
 
+from app.services.agent_token_service import agent_live_trading_enabled
 from app.services.kline import KlineService
 from app.services.quick_trade.notional_limits import (
     check_paper_order_for_tenant,
@@ -34,7 +23,7 @@ from app.utils.logger import get_logger
 from flask import request
 
 from . import agent_v1_bp
-from ._helpers import envelope, error, get_json_or_400
+from ._helpers import public_request_error, envelope, error, get_json_or_400
 
 logger = get_logger(__name__)
 _kline = KlineService()
@@ -46,8 +35,7 @@ _ORDER_FIELDS = {
 
 
 def _live_trading_kill_switch() -> bool:
-    agent_enabled = os.getenv("AGENT_LIVE_TRADING_ENABLED", "false").lower() in ("1", "true", "yes")
-    return is_live_trading_enabled() and agent_enabled
+    return is_live_trading_enabled() and agent_live_trading_enabled()
 
 
 def _last_price(market: str, symbol: str) -> float | None:
@@ -518,11 +506,11 @@ def place_order():
                 result = _place_live_order(body=body, user_id=current_user_id())
         except ValueError as exc:
             _finish_live_notional("failed")
-            return error(400, str(exc), http=400)
+            return error(400, public_request_error(exc), http=400)
         except Exception as exc:
             _finish_live_notional("failed")
             logger.error(f"agent_v1 live quick_trade failed: {exc}", exc_info=True)
-            return error(500, "live quick_trade failed", details=str(exc), http=500)
+            return error(500, "live quick_trade failed", http=500)
         _finish_live_notional("executed")
         result["notional_policy"] = limit_state
         record_completed_job(
@@ -641,7 +629,7 @@ def kill_switch():
             live_failures.append({
                 "trade_id": row.get("id"),
                 "exchange_order_id": row.get("exchange_order_id"),
-                "error": str(exc)[:300],
+                "error": "cancel_failed",
             })
 
     with get_db_connection() as db:

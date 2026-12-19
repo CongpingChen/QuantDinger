@@ -18,6 +18,14 @@ from app.services.pending_orders.sent_order_recovery import (
 )
 
 
+@pytest.mark.parametrize("payload", ['{"strategy_id":9}', {"strategy_id": 9}, "[]", "null", "bad"])
+def test_reconciliation_payload_handles_decoded_and_invalid_data(payload):
+    from app.utils.json_helpers import json_object
+
+    expected = {"strategy_id": 9} if isinstance(payload, dict) or "strategy_id" in payload else {}
+    assert json_object(payload) == expected
+
+
 def test_live_order_adapter_call_uses_only_supported_constructor_keywords():
     """Keep the worker and adapter constructor contract in sync."""
     source = textwrap.dedent(inspect.getsource(worker_module.PendingOrderWorker._execute_live_order))
@@ -65,7 +73,7 @@ def _worker(monkeypatch, row, *, exchange_fill):
         lambda strategy_id: {"user_id": 7, "exchange_config": {"exchange_id": "binance"}},
     )
     monkeypatch.setattr(worker_module, "resolve_exchange_config", lambda cfg, user_id: dict(cfg))
-    monkeypatch.setattr(worker_module, "create_client", lambda cfg, market_type: object())
+    monkeypatch.setattr(worker_module, "create_client", lambda cfg, market_type, user_id: object())
     monkeypatch.setattr(worker_module, "query_grid_order_fill", lambda *args, **kwargs: exchange_fill)
     monkeypatch.setattr(worker_module, "persist_strategy_fill", lambda **kwargs: persisted.append(kwargs))
     monkeypatch.setattr(worker_module, "append_strategy_log", lambda *args, **kwargs: None)
@@ -89,8 +97,29 @@ def test_live_sent_sync_persists_only_incremental_partial_fill(monkeypatch):
     assert snapshots[0]["filled"] == pytest.approx(0.75)
 
 
+@pytest.mark.parametrize(("reported_filled", "has_new_fill"), [
+    (0.4, False),
+    (0.4000000000000001, False),
+    (0.40000002, True),
+])
+def test_live_reconciliation_logs_only_positive_fill_delta(monkeypatch, reported_filled, has_new_fill):
+    row = _row(filled=0.4, avg_price=100.0)
+    worker, _, persisted = _worker(monkeypatch, row, exchange_fill=(reported_filled, 100.0, "partial"))
+    logs = []
+    monkeypatch.setattr(worker_module, "append_strategy_log", lambda *args: logs.append(args))
+
+    worker._sync_one_live_sent_order(row)
+
+    assert len(persisted) == 1
+    fill_logs = [message for _, level, message in logs if level == "trade"]
+    assert bool(fill_logs) is has_new_fill
+    if has_new_fill:
+        assert float(fill_logs[0].split("filled=", 1)[1].split()[0]) > 0
+
+
 @pytest.mark.parametrize("reported_average", [210.5, 210.500001, 210.499999])
-def test_alpaca_filled_order_backfills_authoritative_zero_fee(monkeypatch, reported_average):
+@pytest.mark.parametrize("previous_filled", [1.0, 0.5, 1.0000000001, 0.99999998])
+def test_alpaca_filled_order_backfills_authoritative_zero_fee(monkeypatch, reported_average, previous_filled):
     class Broker:
         def get_order_status(self, order_id):
             assert order_id == "alpaca-order-41"
@@ -117,7 +146,7 @@ def test_alpaca_filled_order_backfills_authoritative_zero_fee(monkeypatch, repor
         "exchange_id": "alpaca",
         "exchange_order_id": "alpaca-order-41",
         "amount": 1.0,
-        "filled": 1.0,
+        "filled": previous_filled,
         "avg_price": 210.5,
         "payload_json": '{"strategy_id":9,"strategy_run_id":3,"order_intent_id":5,"symbol":"AAPL","signal_type":"open_long"}',
     }
@@ -136,11 +165,20 @@ def test_alpaca_filled_order_backfills_authoritative_zero_fee(monkeypatch, repor
     monkeypatch.setattr(worker_module, "create_client", lambda cfg: Broker())
     monkeypatch.setattr(worker_module, "dispatch_requested_cancel", lambda *args, **kwargs: None)
     monkeypatch.setattr(worker_module, "persist_strategy_fill", lambda **kwargs: persisted.append(kwargs) or (None, None))
-    monkeypatch.setattr(worker_module, "append_strategy_log", lambda *args, **kwargs: None)
+    logs = []
+    monkeypatch.setattr(worker_module, "append_strategy_log", lambda *args, **kwargs: logs.append(args))
 
     worker._sync_one_alpaca_sent_order(row)
 
-    assert persisted[0]["filled"] == 0.0
+    assert persisted[0]["filled"] == pytest.approx(1.0 - previous_filled)
+    fill_logs = [entry[2] for entry in logs if entry[1] == "trade"]
+    if 1.0 - previous_filled > worker_module.ALPACA_FILL_DELTA_EPSILON:
+        assert len(fill_logs) == 1
+        assert "pending_id=41" in fill_logs[0]
+        assert "cumulative_filled=1" in fill_logs[0]
+        assert "filled=0.000000 " not in fill_logs[0]
+    else:
+        assert fill_logs == []
     assert persisted[0]["cumulative_fees"] == {"USD": 0.0}
     assert persisted[0]["cumulative_commission_quote"] == 0.0
     assert persisted[0]["fee_status"] == "actual_zero"
@@ -449,7 +487,7 @@ def test_bitget_precision_normalized_fill_releases_residual_sent_order(monkeypat
         lambda strategy_id: {"user_id": 7, "exchange_config": {"exchange_id": "bitget"}},
     )
     monkeypatch.setattr(worker_module, "resolve_exchange_config", lambda cfg, user_id: dict(cfg))
-    monkeypatch.setattr(worker_module, "create_client", lambda cfg, market_type: Client())
+    monkeypatch.setattr(worker_module, "create_client", lambda cfg, market_type, user_id: Client())
     monkeypatch.setattr(
         worker_module,
         "query_grid_order_fill",
@@ -712,7 +750,11 @@ def test_live_sent_sync_reconciles_ibkr_submitted_order(monkeypatch):
         lambda strategy_id: {"user_id": 7, "exchange_config": {"exchange_id": "ibkr"}},
     )
     monkeypatch.setattr(worker_module, "resolve_exchange_config", lambda cfg, user_id: dict(cfg))
-    monkeypatch.setattr(worker_module, "create_client", lambda cfg, market_type: Client())
+    def create_client(cfg, market_type, user_id):
+        assert user_id == 7
+        return Client()
+
+    monkeypatch.setattr(worker_module, "create_client", create_client)
     monkeypatch.setattr(
         worker_module,
         "query_grid_order_fill",

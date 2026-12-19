@@ -472,6 +472,10 @@ components:
     BillingOrderRequest:
       type: object
       properties:
+        amount_usd:
+          type: number
+          default: null
+          nullable: true
         plan:
           type: string
           minLength: 1
@@ -1597,6 +1601,36 @@ paths:
         page_size: int (default 20)'
       tags:
       - Users
+      parameters:
+      - in: query
+        name: user_id
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+      - in: query
+        name: view
+        schema:
+          type: string
+          enum:
+          - raw
+          - spending
+          default: raw
+        description: Spending lists paid usage and purchases, consolidating AI reservations
+          before pagination.
+      - in: query
+        name: page
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
       operationId: getApiUsersCreditsLog
       x-visibility: internal
   /api/users/login-logs:
@@ -1766,6 +1800,30 @@ paths:
         page_size: int (default 20)'
       tags:
       - Users
+      parameters:
+      - in: query
+        name: view
+        schema:
+          type: string
+          enum:
+          - raw
+          - statement
+          default: raw
+        description: Statement consolidates complete AI reservations and refunds per
+          call without changing the ledger.
+      - in: query
+        name: page
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
       operationId: getApiUsersMyCreditsLog
       x-visibility: internal
   /api/users/my-referrals:
@@ -2177,6 +2235,27 @@ paths:
       - Indicator
       operationId: getApiIndicatorKline
       x-visibility: public
+  /api/indicator/chart-stream-ticket:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Grant a single-use subscription to one chart or the current user's
+        watchlist.
+      tags:
+      - Indicator
+      operationId: postApiIndicatorChartStreamTicket
+      x-visibility: public
   /api/indicator/multi-kline:
     post:
       responses:
@@ -2466,6 +2545,109 @@ paths:
       - Strategy
       operationId: getApiBacktestGet
       summary: Get Api Backtest Get
+      x-visibility: internal
+  /api/backtest/replay:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Page original replay candles, restricted to the owner's saved run.
+      tags:
+      - Strategy
+      operationId: getApiBacktestReplay
+      x-visibility: internal
+  /api/backtest/review:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Analyze saved backtests; ignores client code, results and conversation
+        history.
+      tags:
+      - Strategy
+      operationId: postApiBacktestReview
+      x-visibility: internal
+  /api/backtest/review/history:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: List or retrieve analysis for the authenticated owner and exact run
+        pair.
+      tags:
+      - Strategy
+      operationId: getApiBacktestReviewHistory
+      x-visibility: internal
+  /api/backtest/review/experiment:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Confirm one server-validated proposal; never accepts client code or
+        parameters.
+      tags:
+      - Strategy
+      operationId: getApiBacktestReviewExperiment
+      x-visibility: internal
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Confirm one server-validated proposal; never accepts client code or
+        parameters.
+      tags:
+      - Strategy
+      operationId: postApiBacktestReviewExperiment
       x-visibility: internal
   /api/strategy-evolution/parameter-space:
     get:
@@ -2790,6 +2972,14 @@ paths:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       summary: Search the logical asset catalog used by user watchlists.
+      description: 'Matches codes, source names and active aliases, including Simplified
+        and
+
+        Traditional Chinese variants. Results retain their catalog asset_id.
+
+        The name field follows X-App-Lang (or language / Accept-Language), using
+
+        a stored translation when available; name_original retains the source name.'
       tags:
       - Market
       operationId: getApiMarketAssetsSearch
@@ -2850,6 +3040,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       summary: Get watchlist for the current user.
+      description: 'Names use the same request-language preference as asset search,
+        with the
+
+        source value in name_original. Saved user_id / asset_id associations are unchanged.'
       tags:
       - Market
       operationId: getApiMarketWatchlistGet
@@ -2893,6 +3087,33 @@ paths:
       tags:
       - Market
       operationId: postApiMarketWatchlistRemove
+      x-visibility: public
+  /api/market/watchlist/stream:
+    get:
+      responses:
+        '200':
+          description: Authenticated quote snapshots and changes; bounded streams
+            or single-frame fallback
+          headers:
+            X-Quote-Reconnect-Ms:
+              description: Minimum reconnect delay in milliseconds
+              schema:
+                type: integer
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: Authentication required
+        '503':
+          description: Shared snapshot service unavailable; use watchlist/prices
+      summary: Stream only the authenticated user's watched assets; renew auth on
+        reconnect.
+      tags:
+      - Market
+      security:
+      - HumanJWT: []
+      operationId: getApiMarketWatchlistStream
       x-visibility: public
   /api/market/watchlist/prices:
     get:
@@ -3477,7 +3698,7 @@ paths:
       operationId: postApiFactorsResearch
       summary: Post Api Factors Research
       x-visibility: internal
-  /api/factors/fundamentals/coverage:
+  /api/factors/fundamentals/market/{market}:
     get:
       responses:
         '400':
@@ -3494,10 +3715,23 @@ paths:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       tags:
       - Factor
-      operationId: getApiFactorsFundamentalsCoverage
-      summary: Get Api Factors Fundamentals Coverage
+      operationId: getApiFactorsFundamentalsMarketMarket
+      summary: Get Api Factors Fundamentals Market Market
+      parameters:
+      - name: market
+        in: path
+        required: true
+        schema:
+          type: string
       x-visibility: internal
-  /api/factors/fundamentals/sync:
+    parameters:
+    - in: path
+      name: market
+      required: true
+      schema:
+        type: string
+        minLength: 1
+  /api/factors/fundamentals/market/{market}/sync:
     post:
       responses:
         '400':
@@ -3514,43 +3748,23 @@ paths:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       tags:
       - Factor
-      operationId: postApiFactorsFundamentalsSync
-      summary: Post Api Factors Fundamentals Sync
-      x-visibility: internal
-  /api/factors/fundamentals/universe/{universe_id}:
-    get:
-      responses:
-        '400':
-          description: Bad Request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HumanErrorEnvelope'
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HumanSuccessEnvelope'
-      tags:
-      - Factor
-      operationId: getApiFactorsFundamentalsUniverseUniverseId
-      summary: Get Api Factors Fundamentals Universe Universe Id
+      operationId: postApiFactorsFundamentalsMarketMarketSync
+      summary: Post Api Factors Fundamentals Market Market Sync
       parameters:
-      - name: universe_id
+      - name: market
         in: path
         required: true
         schema:
-          type: integer
+          type: string
       x-visibility: internal
     parameters:
     - in: path
-      name: universe_id
+      name: market
       required: true
       schema:
-        type: integer
-        minimum: 0
-  /api/factors/fundamentals/universe/{universe_id}/sync:
+        type: string
+        minLength: 1
+  /api/factors/fundamentals/market/{market}/schedule:
     post:
       responses:
         '400':
@@ -3567,23 +3781,23 @@ paths:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       tags:
       - Factor
-      operationId: postApiFactorsFundamentalsUniverseUniverseIdSync
-      summary: Post Api Factors Fundamentals Universe Universe Id Sync
+      operationId: postApiFactorsFundamentalsMarketMarketSchedule
+      summary: Post Api Factors Fundamentals Market Market Schedule
       parameters:
-      - name: universe_id
+      - name: market
         in: path
         required: true
         schema:
-          type: integer
+          type: string
       x-visibility: internal
     parameters:
     - in: path
-      name: universe_id
+      name: market
       required: true
       schema:
-        type: integer
-        minimum: 0
-  /api/factors/fundamentals/universe/{universe_id}/schedule:
+        type: string
+        minLength: 1
+  /api/factors/fundamentals/market/{market}/cancel:
     post:
       responses:
         '400':
@@ -3600,22 +3814,22 @@ paths:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       tags:
       - Factor
-      operationId: postApiFactorsFundamentalsUniverseUniverseIdSchedule
-      summary: Post Api Factors Fundamentals Universe Universe Id Schedule
+      operationId: postApiFactorsFundamentalsMarketMarketCancel
+      summary: Post Api Factors Fundamentals Market Market Cancel
       parameters:
-      - name: universe_id
+      - name: market
         in: path
         required: true
         schema:
-          type: integer
+          type: string
       x-visibility: internal
     parameters:
     - in: path
-      name: universe_id
+      name: market
       required: true
       schema:
-        type: integer
-        minimum: 0
+        type: string
+        minLength: 1
   /api/market-modules/:
     get:
       responses:
@@ -4323,6 +4537,204 @@ paths:
       - AIChat
       operationId: postApiAiChatHistorySave
       x-visibility: internal
+  /api/ai/research-tasks:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '202':
+          description: Persisted research task; scheduler recovers deferred dispatch
+      summary: Create an idempotent, bounded research task from an owned saved backtest.
+      tags:
+      - AIChat
+      security:
+      - HumanJWT: []
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 80
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - run_id
+              - goal
+              properties:
+                run_id:
+                  type: integer
+                  minimum: 1
+                goal:
+                  type: string
+                  minLength: 1
+                  maxLength: 4000
+                validate:
+                  type: boolean
+                  default: false
+                budget:
+                  type: number
+                  minimum: 0
+                  exclusiveMinimum: true
+                  maximum: 10000
+                  default: 200
+                model:
+                  type: string
+                  maxLength: 200
+                reasoning_choice:
+                  type: string
+                  maxLength: 30
+                language:
+                  type: string
+                  maxLength: 20
+      operationId: postApiAiResearchTasks
+      x-visibility: internal
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: List the owner's latest 30 tasks without starting work.
+      tags:
+      - AIChat
+      operationId: getApiAiResearchTasks
+      x-visibility: internal
+  /api/ai/research-tasks/{task_id}:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Read persisted task progress, reports and experiment artifacts.
+      tags:
+      - AIChat
+      operationId: getApiAiResearchTasksTaskId
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+  /api/ai/research-tasks/{task_id}/cancel:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Cancel future steps and cooperatively cancel the owned child experiment.
+      tags:
+      - AIChat
+      operationId: postApiAiResearchTasksTaskIdCancel
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
+  /api/ai/research-tasks/{task_id}/approve:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: Approve only the persisted proposal; repeated approval is idempotent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Approve the exact offline experiment displayed in the conversation.
+      tags:
+      - AIChat
+      security:
+      - HumanJWT: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - approval_token
+              properties:
+                approval_token:
+                  type: string
+      operationId: postApiAiResearchTasksTaskIdApprove
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: task_id
+      required: true
+      schema:
+        type: string
+        minLength: 1
   /api/indicator/getIndicators:
     get:
       responses:
@@ -4546,7 +4958,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
-      summary: Serve generated marketplace preview images.
+      summary: Serve only the current preview of a visible indicator.
       tags:
       - Indicator
       operationId: getApiIndicatorPreviewImagesFilename
@@ -5400,8 +5812,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
       summary: Get trade records for the current user's strategy.
+      description: 'The response includes trade_stats (completed_trades, wins, win_rate)
+
+        computed from net realized P&L of all settled exit fills before grouping and
+
+        pagination. Entry fills and non-trading adjustments are excluded.'
       tags:
       - Strategy
+      parameters:
+      - in: query
+        name: group_by
+        schema:
+          type: string
+          enum:
+          - order
+        description: Optional order grouping before pagination. Non-grid fills with
+          a verified order identity are summarized with fill_count and children containing
+          the original executions. Omit for the existing per-fill response. Cost summaries
+          always use the original ledger.
       operationId: getApiStrategiesTrades
       x-visibility: internal
   /api/strategies/equityCurve:
@@ -6337,6 +6765,164 @@ paths:
       schema:
         type: integer
         minimum: 0
+  /api/settings/ai-token-billing:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Settings
+      operationId: getApiSettingsAiTokenBilling
+      summary: Get Api Settings Ai Token Billing
+      x-visibility: internal
+    put:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Settings
+      operationId: putApiSettingsAiTokenBilling
+      summary: Put Api Settings Ai Token Billing
+      x-visibility: internal
+  /api/settings/ai-token-billing/discover:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Settings
+      operationId: postApiSettingsAiTokenBillingDiscover
+      summary: Post Api Settings Ai Token Billing Discover
+      x-visibility: internal
+  /api/settings/ai-token-billing/import:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Settings
+      operationId: getApiSettingsAiTokenBillingImport
+      summary: Get Api Settings Ai Token Billing Import
+      x-visibility: internal
+  /api/settings/ai-token-billing/recommend:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Settings
+      operationId: postApiSettingsAiTokenBillingRecommend
+      summary: Post Api Settings Ai Token Billing Recommend
+      x-visibility: internal
+  /api/settings/ai-token-billing/usage:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: List all users' AI calls; page/page_size opt into full-history pagination.
+      tags:
+      - Settings
+      parameters:
+      - in: query
+        name: page
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+        description: Page number. Supplying either pagination parameter returns items,
+          total, page and page_size; omitting both preserves the legacy latest-50
+          array.
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 10
+        description: Records per page, capped at 100. Out-of-range pages resolve to
+          the last available page.
+      operationId: getApiSettingsAiTokenBillingUsage
+      x-visibility: internal
+  /api/settings/ai-token-billing/reconcile:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Settings
+      operationId: postApiSettingsAiTokenBillingReconcile
+      summary: Post Api Settings Ai Token Billing Reconcile
+      x-visibility: internal
   /api/settings/schema:
     get:
       responses:
@@ -6590,10 +7176,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Get instrument specifications.
+      description: 'Matches codes, source names and active aliases across Simplified
+        and
+
+        Traditional Chinese. Display names follow X-App-Lang (or language /
+
+        Accept-Language); name_original retains the catalog source name.
+
+        Board lots and other trading specifications remain source-defined.'
       tags:
       - Settings
       operationId: getApiSettingsInstrumentCatalog
-      summary: Get Api Settings Instrument Catalog
       x-visibility: internal
   /api/settings/save:
     post:
@@ -7048,6 +7642,133 @@ paths:
       - Portfolio
       operationId: postApiPortfolioGroupsRename
       x-visibility: internal
+  /api/portfolio/overview:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Portfolio
+      parameters:
+      - in: query
+        name: journalPaging
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Omit embedded activity and fetch it from /overview/journal.
+      operationId: getApiPortfolioOverview
+      summary: Get Api Portfolio Overview
+      x-visibility: internal
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Portfolio
+      parameters:
+      - in: query
+        name: journalPaging
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Omit embedded activity and fetch it from /overview/journal.
+      operationId: postApiPortfolioOverview
+      summary: Post Api Portfolio Overview
+      x-visibility: internal
+  /api/portfolio/overview/journal:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Read the current user's asset activity in descending event order.
+      tags:
+      - Portfolio
+      parameters:
+      - in: query
+        name: scope
+        required: true
+        schema:
+          type: string
+          enum:
+          - live
+          - paper
+      - in: query
+        name: before
+        schema:
+          type: string
+          pattern: ^[1-9][0-9]{0,18}$
+        description: Exclusive nextCursor from the previous page. Omit for the newest
+          20 entries.
+      operationId: getApiPortfolioOverviewJournal
+      x-visibility: internal
+  /api/portfolio/overview/fills:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Read recent executions without posting a cash flow or updating positions.
+      tags:
+      - Portfolio
+      parameters:
+      - in: query
+        name: scope
+        required: true
+        schema:
+          type: string
+          enum:
+          - live
+          - paper
+      - in: query
+        name: account
+        required: true
+        schema:
+          type: string
+        description: Enabled portfolio account. Recent venue executions only, up to
+          100 per product.
+      operationId: getApiPortfolioOverviewFills
+      x-visibility: internal
   /api/ibkr/status:
     get:
       responses:
@@ -7215,6 +7936,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '409':
+          description: This intent is pending or its body/query differs from the original
+            request. Do not automatically resubmit.
       summary: Place an IBKR order.
       description: 'Request body:
 
@@ -7231,6 +7955,16 @@ paths:
         price (required for limit orders): Limit price'
       tags:
       - IBKR
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{16,100}$
+        description: One key per intended order. Matching completed requests replay
+          the original response; pending or changed requests return 409. Scoped to
+          the authenticated user and route.
       operationId: postApiIbkrOrder
       x-visibility: internal
   /api/ibkr/order/{order_id}:
@@ -7468,6 +8202,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '409':
+          description: This intent is pending or its body/query differs from the original
+            request. Do not automatically resubmit.
       summary: Place an Alpaca order.
       description: 'Request body:
 
@@ -7486,6 +8223,16 @@ paths:
         extendedHours (optional): Allow extended-hours limit orders'
       tags:
       - Alpaca
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{16,100}$
+        description: One key per intended order. Matching completed requests replay
+          the original response; pending or changed requests return 409. Scoped to
+          the authenticated user and route.
       operationId: postApiAlpacaOrder
       x-visibility: internal
   /api/alpaca/order/{order_id}:
@@ -7929,16 +8676,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '409':
+          description: This intent is pending or its body/query differs from the original
+            request. Do not automatically resubmit.
       tags:
       - Account
-      operationId: postApiBrokerOrder
-      summary: Post Api Broker Order
       parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{16,100}$
+        description: One key per intended order. Matching completed requests replay
+          the original response; pending or changed requests return 409. Scoped to
+          the authenticated user and route.
       - name: broker
         in: path
         required: true
         schema:
           type: string
+      operationId: postApiBrokerOrder
+      summary: Post Api Broker Order
       x-visibility: internal
     parameters:
     - in: path
@@ -8010,6 +8769,172 @@ paths:
       - Forthright
       operationId: postApiForthrightClosePosition
       summary: Post Api Forthright Close Position
+      x-visibility: internal
+  /api/forthright/market-data:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: getApiForthrightMarketData
+      summary: Get Api Forthright Market Data
+      x-visibility: internal
+  /api/forthright/order-book:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: getApiForthrightOrderBook
+      summary: Get Api Forthright Order Book
+      x-visibility: internal
+  /api/forthright/restrictions:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: getApiForthrightRestrictions
+      summary: Get Api Forthright Restrictions
+      x-visibility: internal
+  /api/forthright/preview:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: postApiForthrightPreview
+      summary: Post Api Forthright Preview
+      x-visibility: internal
+  /api/forthright/strategy-orders:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Forthright
+      operationId: getApiForthrightStrategyOrders
+      summary: Get Api Forthright Strategy Orders
+      x-visibility: internal
+  /api/forthright/strategy-orders/cancel:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '409':
+          description: This intent is pending or its body/query differs from the original
+            request. Do not automatically resubmit.
+      tags:
+      - Forthright
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{16,100}$
+        description: One key per intended order. Matching completed requests replay
+          the original response; pending or changed requests return 409. Scoped to
+          the authenticated user and route.
+      operationId: postApiForthrightStrategyOrdersCancel
+      summary: Post Api Forthright Strategy Orders Cancel
+      x-visibility: internal
+  /api/forthright/amend:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '409':
+          description: This intent is pending or its body/query differs from the original
+            request. Do not automatically resubmit.
+      tags:
+      - Forthright
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{16,100}$
+        description: One key per intended order. Matching completed requests replay
+          the original response; pending or changed requests return 409. Scoped to
+          the authenticated user and route.
+      operationId: postApiForthrightAmend
+      summary: Post Api Forthright Amend
       x-visibility: internal
   /api/global-market/overview:
     get:
@@ -9116,6 +10041,67 @@ paths:
       - FastAnalysis
       operationId: getApiFastAnalysisSimilarPatterns
       x-visibility: public
+  /api/billing/ai-models:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Billing
+      operationId: getApiBillingAiModels
+      summary: Get Api Billing Ai Models
+      x-visibility: private
+  /api/billing/ai-usage:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Get Api Billing Ai Usage
+      tags:
+      - Billing
+      parameters:
+      - in: query
+        name: page
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+        description: Page number. Supplying either pagination parameter returns items,
+          total, page and page_size; omitting both preserves the legacy latest-50
+          array.
+      - in: query
+        name: page_size
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 10
+        description: Records per page, capped at 100. Out-of-range pages resolve to
+          the last available page.
+      operationId: getApiBillingAiUsage
+      description: List the signed-in user's AI calls; page/page_size opt into full-history
+        pagination.
+      x-visibility: private
   /api/billing/plans:
     get:
       responses:
@@ -9512,6 +10498,29 @@ paths:
       schema:
         type: integer
         minimum: 0
+  /api/quick-trade/account-events:
+    get:
+      responses:
+        '400':
+          description: Invalid credential identifier
+        '200':
+          description: Opaque account revision hints; bounded SSE or single-frame
+            fallback
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '404':
+          description: Credential not owned by the authenticated user
+        '503':
+          description: Change feed unavailable; retain periodic account refresh
+      tags:
+      - QuickTrade
+      security:
+      - HumanJWT: []
+      operationId: getApiQuickTradeAccountEvents
+      summary: Get Api Quick Trade Account Events
+      x-visibility: private
   /api/quick-trade/order-book:
     get:
       responses:
@@ -9550,6 +10559,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
+        '409':
+          description: This intent is pending or its body/query differs from the original
+            request. Do not automatically resubmit.
       requestBody:
         required: true
         content:
@@ -9573,6 +10585,16 @@ paths:
         \ / \"manual\""
       tags:
       - QuickTrade
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{16,100}$
+        description: One key per intended order. Matching completed requests replay
+          the original response; pending or changed requests return 409. Scoped to
+          the authenticated user and route.
       operationId: postApiQuickTradePlaceOrder
       x-visibility: private
   /api/quick-trade/balance:

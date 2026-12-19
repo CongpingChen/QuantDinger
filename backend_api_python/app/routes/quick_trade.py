@@ -24,6 +24,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from flask import g, jsonify, request
+from app.utils.manual_order_idempotency import manual_order_idempotency
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 from app.openapi.schemas.high_risk import (
     QuickTradeCancelRequestSchema, QuickTradeCloseRequestSchema,
@@ -53,7 +54,8 @@ from app.services.quick_trade.history import parse_quick_trade_metadata, history
 from app.services.quick_trade.trade_history import resolve_trade_history
 from app.services.quick_trade.fee_reconciliation import fee_update_from_fill, reconcile_quick_trade_fees
 from app.services.quick_trade.order_reconciliation import reconcile_quick_trade_orders
-from app.services.quick_trade.account_warmup import configure_quick_trade_derivatives, warm_quick_trade_account
+from app.services.quick_trade.account_warmup import configure_quick_trade_derivatives
+from app.services.live_trading.order_warmup import schedule_order_warmup
 from app.services.quick_trade.products import (
     build_product_aware_config as _build_product_aware_config,
 )
@@ -71,7 +73,7 @@ from app.services.quick_trade.sizing import (
 from app.services.quick_trade.external_closes import sync_exchange_close_fills as _sync_exchange_close_fills
 from app.services.quick_trade.transport import close_quick_trade_transport, open_quick_trade_transport
 from app.services.quick_trade.order_safety import (
-    matching_position_size as _matching_position_size,
+    matching_position_size,
     normalized_submission_quantity,
     serialized_quick_trade_close, serialized_quick_trade_order,
     verify_full_market_close,
@@ -82,13 +84,35 @@ from app.services.quick_trade.spot_positions import (
     enrich_spot_positions as _enrich_spot_positions_impl,
     quick_trade_spot_avg_entry_price as _quick_trade_spot_avg_entry_price,
 )
-from app.utils.request_guard import RequestGuardError, cache_key, guarded_cached
+from app.utils.request_guard import RequestGuardError
+from app.services.market_data_service import market_data
+from app.observability.trading import order_path, timed_submission
+from app.services.trade_service import trade_service
+from app.services.account_service import account_service
+from app.services.account_changes import publish_account_change
 
 logger = get_logger(__name__)
+
+# Compatibility entrypoint for callers of the former route-local helper.
+_matching_position_size = matching_position_size
 
 quick_trade_blp = Blueprint('quick_trade', __name__)
 quick_trade_blp.before_request(open_quick_trade_transport)
 quick_trade_blp.teardown_request(close_quick_trade_transport)
+
+
+@quick_trade_blp.route('/account-events', methods=['GET'])
+@quick_trade_blp.doc(security=[{"HumanJWT": []}], responses={
+    "200": {"description": "Opaque account revision hints; bounded SSE or single-frame fallback",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+    "400": {"description": "Invalid credential identifier"},
+    "404": {"description": "Credential not owned by the authenticated user"},
+    "503": {"description": "Change feed unavailable; retain periodic account refresh"},
+})
+@login_required
+def account_events():
+    from app.services.account_changes import account_events_view
+    return account_events_view()
 
 
 @quick_trade_blp.route('/order-book', methods=['GET'])
@@ -107,8 +131,8 @@ def get_order_book():
     if not is_supported_crypto_exchange(exchange_id):
         return jsonify({"code": 0, "msg": "quickTrade.unsupportedMarket"}), 400
     try:
-        snapshot = fetch_order_book(
-            g.quick_trade_session,
+        snapshot = market_data.order_book(
+            g.quick_trade_session, loader=fetch_order_book,
             exchange_id=exchange_id,
             symbol=symbol,
             market_type=market_type,
@@ -190,6 +214,7 @@ def _record_quick_trade(
             cur.close()
             trade_id = int((row or {}).get("id") or 0)
             if trade_id > 0 and exchange_order_id:
+                publish_account_change(user_id, credential_id)
                 from app.services.execution_streams.repository import ExecutionEventRepository
 
                 ExecutionEventRepository().register_binding(
@@ -216,7 +241,10 @@ def _record_quick_trade(
 @login_required
 @trading_required
 @quick_trade_blp.arguments(QuickTradeOrderRequestSchema, location="json")
+@manual_order_idempotency
+@order_path("quick_order")
 @serialized_quick_trade_order
+@trade_service.command(manual_crypto=True)
 def place_order(body):
     """
     Place a quick market or limit order.
@@ -248,8 +276,6 @@ def place_order(body):
         usdt_amount = float(body.get("amount") or 0)
         requested_base_quantity = float(body.get("quantity") or 0)
         price = float(body.get("price") or 0)
-        reference_price = float(body.get("reference_price") or 0)
-        reference_price_at_ms = int(body.get("reference_price_at_ms") or 0)
         leverage = int(body.get("leverage") or 1)
         market_type = str(body.get("market_type") or "").strip().lower()
         tp_price = float(body.get("tp_price") or 0)
@@ -339,17 +365,10 @@ def place_order(body):
 
         # Spot orders may use quote notional or base quantity.
         # Swap input is margin and expands by leverage.
-        conversion_price = price if order_type == "limit" and price > 0 else 0.0
-        if order_type == "market" and reference_price > 0 and reference_price_at_ms > 0:
-            reference_age_ms = abs(int(time.time() * 1000) - reference_price_at_ms)
-            if reference_age_ms <= 30_000:
-                conversion_price = reference_price
-        base_qty = requested_base_quantity if uses_base_quantity else _convert_usdt_to_base_qty(
-            client,
-            symbol,
-            order_notional_usdt,
-            market_type,
-            conversion_price,
+        base_qty = trade_service.base_quantity(
+            client=client, symbol=symbol, market_type=market_type,
+            quote_amount=order_notional_usdt, base_amount=requested_base_quantity if uses_base_quantity else None,
+            limit_price=price if order_type == "limit" else None, convert=_convert_usdt_to_base_qty,
         )
 
         quote_for_buy = 0.0
@@ -490,7 +509,7 @@ def place_order(body):
             )
         else:
             # Limit orders: use direct client call (execution.py doesn't handle limit orders)
-            result = client.place_limit_order(
+            result = timed_submission(client.place_limit_order)(
                 symbol=symbol,
                 side=side.upper() if "binance" in exchange_id else side,
                 **limit_order_kwargs(client, symbol, base_qty, price, side, market_type, client_order_id),
@@ -715,6 +734,7 @@ def get_balance():
         def _compute_balance() -> Dict[str, Any]:
             swap_bal = empty_balance_dict()
             spot_bal = empty_balance_dict()
+            okx_balance = None
 
             for mt in ("swap", "spot"):
                 try:
@@ -730,16 +750,26 @@ def get_balance():
                     else:
                         cfg = build_exchange_config(credential_id, user_id, {"market_type": mt})
                     client = create_exchange_client(cfg, market_type=mt)
-                    parsed = fetch_balance_raw(
-                        client,
-                        exchange_id=exchange_id,
-                        market_type=mt,
-                        exchange_config=cfg,
-                    )
-                    if mt == market_type:
-                        warm_quick_trade_account(
+                    if exchange_id == "okx":
+                        # Both legs are projections of the same unified wallet.
+                        # Reuse only within this response, never across orders.
+                        if okx_balance is None:
+                            okx_balance = client.get_balance()
+                        parsed = _parse_balance(
+                            okx_balance, exchange_id, mt,
+                            currency=str(cfg.get("settle_currency") or "USDT"),
+                        )
+                    else:
+                        parsed = fetch_balance_raw(
                             client,
                             exchange_id=exchange_id,
+                            market_type=mt,
+                            exchange_config=cfg,
+                        )
+                    if mt == market_type:
+                        schedule_order_warmup(
+                            cfg,
+                            user_id=user_id,
                             symbol=product_args["symbol"],
                             market_type=mt,
                         )
@@ -785,23 +815,9 @@ def get_balance():
                 balance_data.update(err_meta)
             return balance_data
 
-        balance_data = _compute_balance() if request.args.get("refresh") == "1" else guarded_cached(
-            cache_key(
-                "quick_trade_balance",
-                user_id,
-                credential_id,
-                market_type,
-                product_args["symbol"],
-                product_args["instrument_id"],
-                product_args["product_type"],
-                product_args["api_family"],
-            ),
-            _compute_balance,
-            ttl_sec=8,
-            stale_ttl_sec=90,
-            timeout_sec=10,
-            namespace="quick_trade_balance",
-            max_concurrent=4,
+        balance_data = account_service.snapshot(
+            "balance", _compute_balance, user_id=user_id, credential_id=credential_id,
+            venue=exchange_id, product=market_type, identity=product_args, refresh=request.args.get("refresh") == "1",
         )
         return jsonify({"code": 1, "msg": "success", "data": balance_data})
     except RequestGuardError as e:
@@ -1086,24 +1102,12 @@ def get_position():
                 raise
             return positions
 
-        positions = _compute_position() if request.args.get("refresh") == "1" else guarded_cached(
-            cache_key(
-                "quick_trade_position",
-                user_id,
-                credential_id,
-                market_type,
-                symbol,
-                request.args.get("instrument_id", ""),
-                request.args.get("product_type", ""),
-                request.args.get("api_family", ""),
-            ),
-            _compute_position,
-            ttl_sec=2,
-            stale_ttl_sec=90,
-            timeout_sec=10,
-            namespace="quick_trade_position",
-            allow_stale=False,
-            max_concurrent=6,
+        positions = account_service.snapshot(
+            "position", _compute_position, user_id=user_id, credential_id=credential_id,
+            venue=exchange_id_pos, product=market_type, refresh=request.args.get("refresh") == "1",
+            identity={"symbol": symbol, **{name: request.args.get(name, "") for name in (
+                "asset_id", "instrument_id", "product_type", "api_family", "resolve_product",
+            )}},
         )
 
         strategy_conflict = _recent_strategy_conflict(
@@ -1174,7 +1178,9 @@ def _quick_trade_net_base_qty(
 @login_required
 @trading_required
 @quick_trade_blp.arguments(QuickTradeCloseRequestSchema, location="json")
+@order_path("quick_close")
 @serialized_quick_trade_close
+@trade_service.command(manual_crypto=True)
 def close_position(body):
     """
     Close an existing position.
@@ -1239,8 +1245,8 @@ def close_position(body):
             want_side = ""
 
         # Closing quantities must come from a fresh venue snapshot, never UI cache.
-        raw = _fetch_exchange_positions_raw(
-            client, exchange_config, symbol=symbol, market_type=market_type
+        raw = account_service.live_positions(
+            _fetch_exchange_positions_raw, client, exchange_config, symbol=symbol, market_type=market_type
         )
         positions = _parse_positions(raw, strict=True)
 
@@ -1593,6 +1599,7 @@ def close_position(body):
 @login_required
 @trading_required
 @quick_trade_blp.arguments(QuickTradeCancelRequestSchema, location="json")
+@trade_service.command(manual_crypto=True)
 def cancel_order(body):
     """Cancel an active Quick Trade limit order owned by the current user."""
     user_id = int(g.user_id)
@@ -1735,6 +1742,7 @@ def cancel_order(body):
             db.commit()
             cur.close()
 
+        publish_account_change(user_id, credential_id)
         return jsonify({
             "code": 1,
             "msg": "success",
@@ -1943,6 +1951,7 @@ def get_position_protection():
 @login_required
 @trading_required
 @quick_trade_blp.arguments(QuickTradeProtectionRequestSchema, location="json")
+@trade_service.command(manual_crypto=True)
 def set_position_protection(body):
     from app.services.quick_trade.position_activity import gate_protection_orders, validate_exit_price
     from app.services.live_trading.gate import GateUsdtFuturesClient

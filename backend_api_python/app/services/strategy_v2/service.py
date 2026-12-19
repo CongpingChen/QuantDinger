@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from app.services.market.entitlements import owned_reads, submit_market
 from time import perf_counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -21,7 +22,6 @@ from app.data_sources.market_data_context import (
 from app.services.backtest.metrics import (
     benchmark_level_curve,
     calculate_benchmark_relative_metrics,
-    calculate_information_ratio,
 )
 from app.services.backtest_limits import (
     BacktestRangeLimitError,
@@ -37,6 +37,7 @@ from app.services.market_data_settings import resolve_user_market_data_context
 from app.services.market.product_catalog import get_catalog_product
 from app.services.universe import UniverseService, get_universe_service
 from app.utils.logger import get_logger
+from app.utils.request_priority import current_priority, request_priority
 
 from .contract import StrategyV2ContractError, inspect_strategy_v2
 from .factor_benchmark import FactorBenchmarkEngine
@@ -45,6 +46,8 @@ from .frequencies import SUPPORTED_SUBSCRIPTION_FREQUENCIES, normalize_frequency
 from .instruments import instrument_key_from_metadata
 from .models import InstrumentSpec, StrategyManifest
 from .market_data import load_strategy_frame
+from .equity import EQUITY_MARKETS
+from .equity_data import EquityHistoryNotStartedError, load_backtest_frame
 from .sandbox import run_strategy_backtest_isolated
 from .runtime import StrategyV2BacktestRunner
 from .readiness import (
@@ -106,6 +109,7 @@ class StrategyV2BacktestService:
         self.repository = repository or StrategyBacktestRepository()
         self.universe_service = universe_service or get_universe_service()
         self.frame_fetcher = frame_fetcher or load_strategy_frame
+        self.backtest_frame_fetcher = frame_fetcher or load_backtest_frame
         self.fundamental_enricher = fundamental_enricher
         self.data_kind = str(data_kind or "market")
         self.data_source = str(data_source or "system_market_data_router")
@@ -115,6 +119,7 @@ class StrategyV2BacktestService:
     def compile(self, code: str) -> dict[str, Any]:
         return inspect_strategy_v2(code).manifest.metadata()
 
+    @owned_reads
     def research_factor(
         self,
         *,
@@ -213,6 +218,7 @@ class StrategyV2BacktestService:
         })
         return result
 
+    @owned_reads
     def research_universe_factor(
         self,
         *,
@@ -228,6 +234,8 @@ class StrategyV2BacktestService:
         commission: float = 0.0005,
         slippage: float = 0.0005,
         neutralize_industry: bool = False,
+        direction: int = 1,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         normalized_frequency = normalize_frequency(frequency)
         if normalized_frequency not in SUPPORTED_SUBSCRIPTION_FREQUENCIES:
@@ -279,12 +287,16 @@ class StrategyV2BacktestService:
             warmup_bars=warmup_bars,
             fetch_start=fetch_start,
         )
+        if on_progress:
+            on_progress({"phase": "loading_universe", "percent": 5})
         frames, skipped = self.fetch_frames(
             candidates,
             normalized_frequency,
             fetch_start,
             end_date,
         )
+        if on_progress:
+            on_progress({"phase": "factor_research", "percent": 65})
         if not frames:
             raise StrategyV2ContractError("strategyV2.noMarketData")
         if len(frames) < minimum_symbols:
@@ -296,6 +308,8 @@ class StrategyV2BacktestService:
             if custom_factor
             else FactorResearchEngine.required_fields(factor_id)
         )
+        if neutralize_industry:
+            required_fields.add("industry")
         if required_fields - {"open", "high", "low", "close", "volume", "amount"}:
             enricher = self.fundamental_enricher or get_fundamental_data_service().enrich_panel
             frames = enricher(frames, candidates)
@@ -336,8 +350,10 @@ class StrategyV2BacktestService:
             members=candidates,
             annualization_periods=periods_per_year(normalized_frequency, set(markets)),
             custom_factor=custom_factor,
+            direction=direction,
         )
         result.update({
+            "warmupBars": warmup_bars,
             "researchMode": "universe",
             "manifest": manifest,
             "universeId": int(universe_id),
@@ -349,6 +365,7 @@ class StrategyV2BacktestService:
         })
         return result
 
+    @owned_reads
     def benchmark_universe_factors(
         self,
         *,
@@ -368,6 +385,9 @@ class StrategyV2BacktestService:
         minimum_oos_observations: int = 12,
         minimum_abs_oos_ic: float = 0.02,
         minimum_coverage: float = 0.5,
+        evaluation_mode: str = "segmented",
+        combine: bool = False,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         normalized_frequency = normalize_frequency(frequency)
         if normalized_frequency not in SUPPORTED_SUBSCRIPTION_FREQUENCIES:
@@ -389,6 +409,8 @@ class StrategyV2BacktestService:
             seen.add(factor_id)
             normalized_factors.append({
                 "factorId": factor_id,
+                "direction": -1 if item.get("direction") == -1 else 1,
+                "weight": float(item.get("weight", 1)),
                 "factorParams": (
                     dict(item.get("factorParams") or {})
                     if isinstance(item.get("factorParams"), dict)
@@ -401,6 +423,10 @@ class StrategyV2BacktestService:
             raise StrategyV2ContractError(
                 f"strategyV2.factorBenchmarkTooManyFactors:{maximum_factors}"
             )
+        if evaluation_mode not in {"full", "segmented"}:
+            raise StrategyV2ContractError("factor.invalidParams")
+        if any(not math.isfinite(item["weight"]) or item["weight"] <= 0 for item in normalized_factors):
+            raise StrategyV2ContractError("factor.invalidParams")
 
         universe = self.universe_service.get_universe(user_id, int(universe_id))
         validate_universe_history(universe, start_date)
@@ -461,6 +487,8 @@ class StrategyV2BacktestService:
             else FactorResearchEngine.required_fields(item["factorId"])
             for item in normalized_factors
         ])
+        if neutralize_industry:
+            benchmark_required_fields.add("industry")
         if benchmark_required_fields - {"open", "high", "low", "close", "volume", "amount"}:
             enricher = (
                 self.fundamental_enricher
@@ -476,9 +504,18 @@ class StrategyV2BacktestService:
         annualization = periods_per_year(normalized_frequency, set(markets))
         results: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
-        for item in normalized_factors:
+        engine = FactorResearchEngine()
+        prepared = engine._prepare_frames(frames, engine._timestamp(end_date))
+        close = engine._panel(prepared, "close")
+        dates = close.index[(close.index >= engine._timestamp(start_date)) & (close.index <= engine._timestamp(end_date))][::max(1, int(holding_period))]
+        panels = []
+        component_weights = []
+        for completed, item in enumerate(normalized_factors):
+            if on_progress:
+                on_progress({"phase": "computing_factors", "percent": round(20 + 65 * completed / len(normalized_factors)), "completed": completed, "total": len(normalized_factors)})
             try:
-                results.append(FactorResearchEngine().run(
+                panel = engine._factor_panel(prepared, item["factorId"], close, item["factorParams"], dates, custom_factor=custom_factors.get(item["factorId"]))
+                results.append(engine.run(
                     frames=frames,
                     factor_id=item["factorId"],
                     factor_params=item["factorParams"],
@@ -493,12 +530,34 @@ class StrategyV2BacktestService:
                     annualization_periods=annualization,
                     include_factor_correlation=False,
                     custom_factor=custom_factors.get(item["factorId"]),
+                    factor_panel=panel,
+                    direction=item["direction"],
                 ))
+                panels.append(panel * item["direction"])
+                component_weights.append(item["weight"])
             except (FactorError, ValueError) as exc:
                 errors.append({"factorId": item["factorId"], "error": str(exc)})
         if not results:
             raise StrategyV2ContractError("strategyV2.factorBenchmarkNoSuccessfulFactors")
 
+        combined_result = None
+        if combine and not errors:
+            from .factor_portfolio import combine_rank_panels
+            membership = engine._membership_panel(candidates, close.index, close.columns)
+            combined = combine_rank_panels(panels, component_weights, membership)
+            try:
+                combined_result = engine.run(
+                    frames=frames, factor_id="combined", factor_panel=combined,
+                    start_date=start_date, end_date=end_date, groups=groups,
+                    holding_period=holding_period, commission=commission, slippage=slippage,
+                    neutralize_industry=neutralize_industry, members=candidates,
+                    annualization_periods=annualization, include_factor_correlation=False,
+                )
+            except (FactorError, ValueError) as exc:
+                errors.append({"factorId": "combined", "error": str(exc)})
+
+        if on_progress:
+            on_progress({"phase": "validating", "percent": 90})
         benchmark = FactorBenchmarkEngine().run(
             results,
             train_fraction=train_fraction,
@@ -530,6 +589,12 @@ class StrategyV2BacktestService:
             },
         }
         benchmark.update({
+            "warmupBars": warmup_bars,
+            "combinationRequested": bool(combine),
+            "evaluationMode": evaluation_mode,
+            "factorSpecifications": normalized_factors,
+            "combinedResult": combined_result,
+            "portfolios": [{"factorId": item["factorId"], "portfolio": item["portfolio"], "direction": item["direction"], "dataCoverage": item["dataCoverage"]} for item in results],
             "researchMode": "benchmark",
             "manifest": manifest,
             "universeId": int(universe_id),
@@ -546,14 +611,29 @@ class StrategyV2BacktestService:
                 "commission": float(commission),
                 "slippage": float(slippage),
                 "neutralized": bool(neutralize_industry),
+                "startDate": str(start_date.date()),
+                "endDate": str(end_date.date()),
             },
         })
         benchmark["summary"].update({
             "requestedFactorCount": len(normalized_factors),
             "failedFactorCount": len(errors),
         })
+        if evaluation_mode == "full":
+            metrics = {row["factorId"]: row for row in results}
+            for row in benchmark["rankings"]:
+                item = metrics[row["factorId"]]
+                row["portfolio"] = item["portfolio"]
+                row["icir"] = item["icir"]
+            benchmark["rankings"].sort(key=lambda row: (-row["portfolio"]["netReturn"], row["factorId"]))
+            for rank, row in enumerate(benchmark["rankings"], 1):
+                row["rank"] = rank
+            benchmark["summary"]["bestFactorId"] = benchmark["rankings"][0]["factorId"]
+            benchmark["summary"]["bestFactorScore"] = None
+        benchmark["summary"]["rankedFirstFactorId"] = benchmark["rankings"][0]["factorId"]
         return benchmark
 
+    @owned_reads
     def run(
         self,
         *,
@@ -651,6 +731,13 @@ class StrategyV2BacktestService:
             data_context=market_data_context,
         )
         frames = frequency_frames.get(frequency, {})
+        equity_failures = [
+            item for item in skipped
+            if str(item.get("reason", "")).startswith("strategyV2.equity")
+            and not (manifest.universe.kind == "dynamic" and item.get("historyStartsAfterEnd"))
+        ]
+        if equity_failures:
+            raise StrategyV2ContractError(equity_failures[0]["reason"])
         if not frames:
             raise StrategyV2ContractError("strategyV2.noMarketData")
         if manifest.universe.kind == "static":
@@ -829,12 +916,12 @@ class StrategyV2BacktestService:
             benchmark_frame = frames.get(benchmark_spec.key)
             if benchmark_frame is None:
                 try:
-                    benchmark_frequency = _review_frequency_for_window(
+                    benchmark_frequency = _benchmark_frequency_for_window(
+                        benchmark_spec.market,
                         frequency,
                         int((end_date - start_date).total_seconds()),
-                        max_bars=3000,
-                    )[0]
-                    benchmark_frame = self.frame_fetcher(
+                    )
+                    benchmark_frame = self.backtest_frame_fetcher(
                         benchmark_spec.market,
                         benchmark_spec.symbol,
                         benchmark_frequency,
@@ -846,23 +933,26 @@ class StrategyV2BacktestService:
                     )
                 except Exception as exc:
                     benchmark_error = str(exc)[:240]
+        benchmark_return_frame = benchmark_frame
+        if benchmark_frame is not None and "equity_model" in benchmark_frame:
+            benchmark_return_frame = benchmark_frame.copy()
+            benchmark_return_frame["close"] *= benchmark_return_frame["signal_factor"]
         benchmark = _build_benchmark_result(
             benchmark_spec,
-            benchmark_frame,
+            benchmark_return_frame,
             result.get("equityCurve") or [],
             initial_capital,
             error=benchmark_error,
         )
         result.update(benchmark)
         result["excessReturn"] = float(result.get("totalReturn") or 0.0) - float(result.get("benchmarkTotalReturn") or 0.0)
-        normalized_benchmark_frequency = normalize_frequency(benchmark_frequency)
         benchmark_markets = (benchmark_spec.market,) if benchmark_spec is not None else manifest.markets
         result["benchmarkRelativeMetrics"] = calculate_benchmark_relative_metrics(
             result.get("equityCurve") or [],
-            benchmark_level_curve(benchmark_frame),
+            benchmark_level_curve(benchmark_return_frame),
             benchmark=benchmark_spec.key if benchmark_spec is not None else None,
-            frequency=normalized_benchmark_frequency,
-            annualization_factor=periods_per_year(normalized_benchmark_frequency, benchmark_markets),
+            frequency=benchmark_frequency,
+            annualization_factor=periods_per_year(benchmark_frequency, benchmark_markets),
             market=benchmark_spec.market if benchmark_spec is not None else "",
         )
         timeframe_provenance = {
@@ -923,6 +1013,17 @@ class StrategyV2BacktestService:
             "sourceControlled": True,
         }
         result["executionAssumptions"] = {
+            "equityModel": "cash_equity_v1" if any("equity_model" in frame for frame in frames.values()) else None,
+            "equityPriceBasis": "raw_execution_point_in_time_adjusted_signals",
+            "equityDataSource": "yahoo_split_normalization_reversed",
+            "equityFeeModel": "commission_plus_estimated_hk_cn_stock_taxes_us_broker_commission_only",
+            "equityDividendPolicy": "gross_receivable_until_known_payment_date",
+            "equityLimitations": ([
+                "historical_rules_may_use_current_catalog",
+                "dividend_payment_dates_and_withholding_may_be_missing",
+                "rights_delistings_borrow_and_us_regulatory_fees_not_modeled",
+                "odd_lot_liquidity_and_price_limit_queue_not_modeled",
+            ] if any("equity_model" in frame for frame in frames.values()) else []),
             "engineVersion": StrategyV2BacktestRunner.VERSION,
             "fillRule": "scheduled_current_open_or_signal_next_open",
             "preFillValuationRule": StrategyV2BacktestRunner.PREFILL_VALUATION_POLICY,
@@ -941,7 +1042,9 @@ class StrategyV2BacktestService:
             "fundingMode": "not_modeled",
             "exchangeEquityProducts": instrument_products,
             "corporateActionsMode": (
-                "underlying_us_equity_series"
+                "split_and_dividend_entitlements"
+                if any("equity_model" in frame for frame in frames.values())
+                else "underlying_us_equity_series"
                 if any(
                     str(item.get("product_type") or "").strip().lower() == "direct_equity"
                     for item in instrument_products
@@ -1055,7 +1158,7 @@ class StrategyV2BacktestService:
         workers = min(8, max(1, len(candidates)))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="strategy-v2-data") as executor:
             futures = {
-                executor.submit(fetch, member): member for member in candidates
+                submit_market(executor, fetch, member): member for member in candidates
             }
             for future in as_completed(futures):
                 member = futures[future]
@@ -1091,8 +1194,9 @@ class StrategyV2BacktestService:
         }
         skipped: list[dict[str, Any]] = []
 
+        @request_priority(current_priority())
         def fetch(member: dict[str, Any], frequency: str):
-            frame = self.frame_fetcher(
+            frame = self.backtest_frame_fetcher(
                 member["market"],
                 member["symbol"],
                 frequency,
@@ -1117,7 +1221,7 @@ class StrategyV2BacktestService:
             thread_name_prefix="strategy-v2-timeframes",
         ) as executor:
             futures = {
-                executor.submit(fetch, member, frequency): (member, frequency)
+                submit_market(executor, fetch, member, frequency): (member, frequency)
                 for member, frequency in requests
             }
             for future in as_completed(futures):
@@ -1140,6 +1244,9 @@ class StrategyV2BacktestService:
                     }
                     if isinstance(exc, MarketDataUnavailableError):
                         item["market_data_error"] = exc.failure.as_dict()
+                    if isinstance(exc, EquityHistoryNotStartedError):
+                        item["historyStartsAfterEnd"] = True
+                        item["firstAvailableAt"] = exc.first_available
                     skipped.append(item)
 
         complete_symbols = set.intersection(
@@ -1572,6 +1679,15 @@ def _review_window_fits(
 ) -> bool:
     span_seconds = max(0, int((end - start).total_seconds()))
     return span_seconds // max(1, bar_seconds) + 2 <= max(1, max_bars)
+
+
+def _benchmark_frequency_for_window(market: str, source_frequency: str, span_seconds: int) -> str:
+    label, _, _ = _review_frequency_for_window(source_frequency, span_seconds, max_bars=3000)
+    frequency = normalize_frequency(label)
+    if market in EQUITY_MARKETS:
+        # Use supported stock bars and keep intraday comparisons intraday.
+        return {"3m": "5m", "4h": "1h", "1w": "1d"}.get(frequency, frequency)
+    return frequency
 
 
 def _review_frequency_for_window(

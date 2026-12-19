@@ -689,9 +689,13 @@ def send_verification_code():
                 return jsonify({'code': 1, 'msg': 'If the email exists, a verification code has been sent', 'data': None})
         
         # Send verification code
-        success, msg = email_service.send_verification_code(
-            email, code_type, ip_address, language=detect_request_language(request, data),
-        )
+        from app.services.security_service import VerificationCodeRateLimitError
+        try:
+            success, msg = email_service.send_verification_code(
+                email, code_type, ip_address, language=detect_request_language(request, data),
+            )
+        except VerificationCodeRateLimitError as exc:
+            return jsonify({'code': 0, 'msg': str(exc), 'data': None}), 429
         
         if success:
             security.log_security_event('verification_code_sent', None, ip_address, 
@@ -885,7 +889,7 @@ def register(data):
         })
         
     except Exception as e:
-        logger.error(f"register error: {e}")
+        logger.error("register error (%s)", type(e).__name__)
         return jsonify({'code': 0, 'msg': 'Registration failed', 'data': None}), 500
 
 
@@ -949,7 +953,7 @@ def reset_password(data):
         return jsonify({'code': 1, 'msg': 'Password reset successful', 'data': None})
         
     except Exception as e:
-        logger.error(f"reset_password error: {e}")
+        logger.error("reset_password error (%s)", type(e).__name__)
         return jsonify({'code': 0, 'msg': 'Password reset failed', 'data': None}), 500
 
 
@@ -1009,7 +1013,7 @@ def change_password(data):
         return jsonify({'code': 1, 'msg': 'Password changed successfully', 'data': None})
         
     except Exception as e:
-        logger.error(f"change_password error: {e}")
+        logger.error("change_password error (%s)", type(e).__name__)
         return jsonify({'code': 0, 'msg': 'Password change failed', 'data': None}), 500
 
 

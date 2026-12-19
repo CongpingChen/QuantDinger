@@ -23,6 +23,27 @@ def test_api_enables_durable_strategy_commands_by_default(monkeypatch):
     assert strategy_commands_enabled() is True
 
 
+@pytest.mark.parametrize("override", ["false", "0", "", "invalid", "true"])
+def test_api_never_schedules_a_local_runtime(monkeypatch, override):
+    from app import startup
+    from app.services.strategy_command_client import StrategyCommandClient
+
+    monkeypatch.setenv("QD_PROCESS_ROLE", "api")
+    monkeypatch.setenv("STRATEGY_COMMANDS_ENABLED", override)
+    monkeypatch.setattr(startup, "_trading_executor", None)
+    assert strategy_commands_enabled()
+    client = startup.get_trading_executor()
+    assert isinstance(client, StrategyCommandClient)
+    assert startup.get_trading_executor() is client
+
+
+@pytest.mark.parametrize("role", ["legacy", "trading"])
+def test_runtime_owner_does_not_send_commands_to_itself(monkeypatch, role):
+    monkeypatch.setenv("QD_PROCESS_ROLE", role)
+    monkeypatch.setenv("STRATEGY_COMMANDS_ENABLED", "true")
+    assert not strategy_commands_enabled()
+
+
 def test_invalid_process_role_fails_fast(monkeypatch):
     monkeypatch.setenv("QD_PROCESS_ROLE", "unknown")
     with pytest.raises(RuntimeError, match="Invalid QD_PROCESS_ROLE"):
@@ -70,6 +91,21 @@ def test_api_startup_does_not_launch_process_local_services(monkeypatch):
     startup.run_startup_hooks(Flask(__name__))
 
 
+@pytest.mark.parametrize("usdt,usdc,expected", [("false", "true", 1), ("true", "false", 1), ("false", "false", 0)])
+def test_payment_worker_starts_for_either_stablecoin(monkeypatch, usdt, usdc, expected):
+    from unittest.mock import Mock
+    from app import startup
+    import app.services.usdt_payment_service as payment_module
+
+    worker = Mock()
+    monkeypatch.setenv("USDT_PAY_ENABLED", usdt)
+    monkeypatch.setenv("USDC_PAY_ENABLED", usdc)
+    monkeypatch.setattr(startup, "_is_debug_reloader_parent", lambda: False)
+    monkeypatch.setattr(payment_module, "get_usdt_order_worker", lambda: worker)
+    startup.start_usdt_order_worker()
+    assert worker.start.call_count == expected
+
+
 def test_pending_order_worker_cannot_be_disabled_by_legacy_env(monkeypatch):
     from app import startup
 
@@ -84,20 +120,24 @@ def test_pending_order_worker_cannot_be_disabled_by_legacy_env(monkeypatch):
             return True
 
     worker = Worker()
+    quote_worker = Worker()
     monkeypatch.setenv("ENABLE_PENDING_ORDER_WORKER", "false")
     monkeypatch.setattr(startup, "get_pending_order_worker", lambda: worker)
     monkeypatch.setattr(startup, "start_execution_stream_supervisor", lambda: None)
     monkeypatch.setattr(startup, "start_grid_fill_poller", lambda: None)
+    monkeypatch.setattr(startup, "_watchlist_quote_collector", quote_worker)
 
     startup._start_trading_support_services()
 
     assert worker.start_calls == 1
+    assert quote_worker.start_calls == 1
 
 
 def test_config_loader_does_not_override_supervisor_environment(monkeypatch):
     import dotenv
     from app.utils import config_loader
 
+    monkeypatch.delenv("QUANTDINGER_ENV_FILE", raising=False)
     calls = []
     monkeypatch.setattr(
         config_loader.Path,

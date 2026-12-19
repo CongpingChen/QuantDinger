@@ -253,6 +253,8 @@ def test_position_value_falls_back_to_cost_basis_without_a_price():
 
 
 def test_route_rejects_oversized_paper_order(client, monkeypatch):
+    state: dict = {}
+    monkeypatch.setattr(notional_limits, "get_db_connection", _fake_db([], state))
     monkeypatch.setattr(quick_trade, "_last_price", lambda _m, _s: 100.0)
     monkeypatch.setattr(
         quick_trade,

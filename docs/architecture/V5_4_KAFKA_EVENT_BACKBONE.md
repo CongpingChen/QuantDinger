@@ -1,5 +1,10 @@
 # V5.4 Kafka Event Backbone
 
+> **Historical design record — not a current deployment guide.**
+> Configuration values and rollout stages below describe this phase. For current
+> defaults and operations, use the [configuration reference](../deployment/CONFIGURATION_REFERENCE.md)
+> and [distributed runtime guide](../deployment/DISTRIBUTED_RUNTIME_SCALING.md).
+
 > Historical phase record: Kafka was a shadow path in V5.4. The current
 > deployment has completed the V5.7 cutover for eligible closed-bar strategies;
 > see [V5.7](V5_7_DISTRIBUTED_BAR_RUNTIME.md) and the
@@ -45,7 +50,7 @@ This is a correctness boundary, not only a scaling key. Prices for the same symb
 | `qd.order.event.v1` | 12 | 30 days | Accepted, rejected, filled, and reconciliation events |
 | `qd.runtime.dlq.v1` | 3 | 30 days | Quarantined messages after bounded retries |
 
-The defaults target a single 8-core/16-GiB host. Partition counts can be increased online before adding more consumer replicas, but should not be reduced or changed casually after production traffic starts because repartitioning changes key placement and replay behavior. The 100k-strategy cluster profile should be benchmarked with 96 or 128 strategy-event partitions, at least three brokers, and `KAFKA_REPLICATION_FACTOR=3`; the one-click stack uses one combined KRaft broker and replication factor one.
+The defaults target a single 8-core/16-GiB host. Partition counts can be increased online before adding more consumer replicas, but should not be reduced or changed casually after production traffic starts because repartitioning changes key placement and replay behavior. The one-click stack uses one combined KRaft broker with a replication factor of one. Size partitions and replication for the workload and failover requirements of each deployment.
 
 ## Delivery guarantees
 

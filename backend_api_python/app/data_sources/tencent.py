@@ -14,7 +14,7 @@ from datetime import datetime
 import re
 from typing import Any, Dict, List, Optional
 
-import requests
+from app.utils.market_http import public_get
 
 from app.data_sources.rate_limiter import get_request_headers, retry_with_backoff, get_tencent_limiter
 from app.data_sources.quote_time import quote_timestamp
@@ -73,7 +73,18 @@ def _lower_code(code: str) -> str:
     return (code or "").strip().lower()
 
 
-def fetch_quotes(codes: List[str], timeout: int = 5) -> Dict[str, List[str]]:
+QUOTE_BATCH_SIZE = 100
+QUOTE_HTTP_TIMEOUT = 5
+
+
+def quote_batch_wait_seconds(count: int) -> float:
+    """Budget for paced chunks and the final response without changing provider limits."""
+    limiter = get_tencent_limiter()
+    chunks = (count + QUOTE_BATCH_SIZE - 1) // QUOTE_BATCH_SIZE
+    return chunks * (limiter.min_interval + limiter.jitter_max) + QUOTE_HTTP_TIMEOUT
+
+
+def fetch_quotes(codes: List[str], timeout: int = QUOTE_HTTP_TIMEOUT) -> Dict[str, List[str]]:
     """Fetch one bounded batch, matching responses by code rather than order.
 
     The caller retries missing quotes on its next cycle instead of expanding a
@@ -82,11 +93,11 @@ def fetch_quotes(codes: List[str], timeout: int = 5) -> Dict[str, List[str]]:
     requested = list(dict.fromkeys(_lower_code(code) for code in codes if code))
     if not requested:
         return {}
-    if len(requested) > 100 or any(not re.fullmatch(r"hk\d{5}", code) for code in requested):
-        raise ValueError("Expected at most 100 canonical HK quote codes")
+    if len(requested) > QUOTE_BATCH_SIZE or any(not re.fullmatch(r"hk[0-9]{5}|(?:sh|sz)[0-9]{6}", code) for code in requested):
+        raise ValueError("Expected at most 100 canonical HK or mainland quote codes")
     assert_fd_available("Tencent quote batch")
     get_tencent_limiter().wait()
-    with requests.get(
+    with public_get(
         "https://qt.gtimg.cn/q=" + ",".join(requested),
         headers=get_request_headers(referer="https://qt.gtimg.cn/"),
         timeout=timeout,
@@ -95,7 +106,7 @@ def fetch_quotes(codes: List[str], timeout: int = 5) -> Dict[str, List[str]]:
         resp.encoding = "gbk"
         text = resp.text or ""
     output = {}
-    for match in re.finditer(r'v_(hk\d{5})="([^"\r\n]*)"', text):
+    for match in re.finditer(r'v_(hk[0-9]{5}|(?:sh|sz)[0-9]{6})="([^"\r\n]*)"', text):
         code, payload = match.groups()
         parts = payload.split("~")
         if code in requested and len(parts) > 5 and parts[2] == code[2:]:
@@ -116,7 +127,7 @@ def fetch_quote(code: str, timeout: int = 8) -> Optional[List[str]]:
     limiter = get_tencent_limiter()
     limiter.wait()
     url = f"https://qt.gtimg.cn/q={c}"
-    with requests.get(url, headers=get_request_headers(referer="https://qt.gtimg.cn/"), timeout=timeout) as resp:
+    with public_get(url, headers=get_request_headers(referer="https://qt.gtimg.cn/"), timeout=timeout) as resp:
         resp.raise_for_status()
         # Tencent quote is often GBK encoded
         try:
@@ -253,7 +264,7 @@ def fetch_kline(code: str, period: str, count: int = 300, adj: str = "qfq", time
 
     url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
     params = {"param": f"{c},{period},,,{int(count)},{adj}"}
-    with requests.get(url, headers=get_request_headers(referer="https://gu.qq.com/"), params=params, timeout=timeout) as resp:
+    with public_get(url, headers=get_request_headers(referer="https://gu.qq.com/"), params=params, timeout=timeout) as resp:
         resp.raise_for_status()
         data = resp.json() if resp.text else {}
     if not isinstance(data, dict) or int(data.get("code", 0)) != 0:

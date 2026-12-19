@@ -18,7 +18,7 @@ from tests.test_order_failure_stop import ledger  # noqa: F401
 
 def add_batch(ledger, group, ids, *, sealed=True, mode="live", user=3, run=11, token=0):
     for order_id in ids:
-        ledger.add(order_id, user_id=user, strategy_run_id=run, execution_mode=mode,
+        ledger.add(order_id, user_id=user, strategy_run_id=run, execution_mode=mode, symbol=f"LEG-{order_id}",
                    payload_json=json.dumps({"rebalance_group_id": group}))
         with ledger.connect() as db:
             with db.cursor() as cur:
@@ -403,7 +403,7 @@ def test_slow_email_never_blocks_order_dispatch_or_reconciliation(monkeypatch):
     try:
         assert entered.wait(1)
         assert synced.wait(1)
-        worker._tick()
+        worker._tick(live=True)
         assert dispatched.is_set()
     finally:
         worker._stop_event.set()

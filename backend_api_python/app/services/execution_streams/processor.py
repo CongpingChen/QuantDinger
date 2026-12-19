@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+from time import perf_counter
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
+from app.observability.trading import observe_projection
 from app.services.exchange_execution import load_strategy_configs, resolve_exchange_config
 from app.services.execution_streams.repository import ExecutionEventRepository
 from app.services.live_trading.factory import create_client
@@ -15,6 +17,7 @@ from app.services.pending_orders.fill_records import persist_strategy_fill, trad
 from app.services.pending_orders.live_order_support import bind_instrument_product_contract
 from app.utils.db import get_db_connection, get_db_transaction
 from app.utils.logger import get_logger
+from app.services.account_service import account_service
 from app.utils.strategy_runtime_logs import append_strategy_log
 from app.services.live_trading.fill_accounting import (
     cumulative_delta,
@@ -40,10 +43,14 @@ class ExecutionEventProcessor:
             grid_actors = GridActorRepository()
         self.grid_actors = grid_actors
 
+    @account_service.projection()
     def process_pending(self, limit: int = 100) -> int:
         processed = 0
         for event in self.repository.pending(limit=limit):
             event_id = int(event.get("id") or 0)
+            started = perf_counter()
+            waiting_for_binding = False
+            unbound = False
             try:
                 if self._already_projected(event_id):
                     self.repository.mark_processed(event_id)
@@ -63,7 +70,15 @@ class ExecutionEventProcessor:
                         age = 999.0
                     if age >= 120:
                         self.repository.mark_processed(event_id)
+                        unbound = True
                         processed += 1
+                    else:
+                        # Keep the fast path while submission is committing. Older
+                        # account events must not monopolize the oldest-first batch.
+                        if age >= 2:
+                            delay = 1.0 if age < 10 else 3.0
+                            self.repository.defer_binding_lookup(event_id, min(delay, 120 - age))
+                        waiting_for_binding = True
                     continue
                 owner_type = str(binding.get("owner_type") or "")
                 if owner_type == "pending_order":
@@ -85,6 +100,9 @@ class ExecutionEventProcessor:
             except Exception as exc:
                 self.repository.mark_failed(event_id, str(exc))
                 logger.warning("Execution event projection failed id=%s: %s", event_id, exc)
+            finally:
+                if not waiting_for_binding:
+                    observe_projection(event, started, unbound=unbound)
         return processed
 
     def _route_grid_event(self, event: Dict[str, Any], binding: Dict[str, Any]) -> bool:
@@ -107,6 +125,7 @@ class ExecutionEventProcessor:
         )
         return True
 
+    @account_service.projection()
     def process_grid_actor_event(
         self,
         actor_event,
@@ -212,7 +231,7 @@ class ExecutionEventProcessor:
             exchange_id=event.get("exchange_id") or "",
             market_type=event.get("market_type") or "swap",
         )
-        client = create_client(cfg, market_type=event.get("market_type") or "swap")
+        client = create_client(cfg, market_type=event.get("market_type") or "swap", user_id=int(sc.get("user_id") or 0))
         event = complete_snapshot(prepare_event(event, client, cfg))
         with get_db_transaction():
             lock_strategy_fills(int(binding.get("strategy_id") or 0))
@@ -266,7 +285,9 @@ class ExecutionEventProcessor:
         )
         market_type = str(event.get("market_type") or pending.get("market_type") or "swap")
         symbol = str(event.get("symbol") or pending.get("symbol") or "")
-        client = event.get("_client") or create_client(exchange_config, market_type=market_type)
+        client = event.get("_client") or create_client(
+            exchange_config, market_type=market_type, user_id=int(sc.get("user_id") or 0)
+        )
         fees, commission_quote = self._fees(event, client=client, symbol=symbol, price=price)
         commission, commission_ccy = self._fee_storage(fees)
         position_filled = self._spot_position_quantity(
@@ -366,6 +387,8 @@ class ExecutionEventProcessor:
             queue_status = "filled" if status == "filled" else "sent"
             if status == "cancelled":
                 queue_status = "cancelled"
+            if status == "rejected":
+                queue_status = "failed"
             cur.execute(
                 """
                 UPDATE pending_orders
@@ -373,6 +396,7 @@ class ExecutionEventProcessor:
                     avg_price = CASE WHEN %s > 0 THEN %s ELSE avg_price END,
                     status = CASE
                         WHEN %s = 'filled' THEN 'filled'
+                        WHEN %s = 'failed' AND status NOT IN ('filled','cancelled') THEN 'failed'
                         WHEN status = 'failed' AND %s > 0 THEN 'sent'
                         WHEN status IN ('failed','cancelled') THEN status
                         ELSE status
@@ -387,6 +411,7 @@ class ExecutionEventProcessor:
                     target,
                     aggregate_avg,
                     aggregate_avg,
+                    queue_status,
                     queue_status,
                     target,
                     str(event.get("fee_status") or "pending"),
@@ -403,13 +428,22 @@ class ExecutionEventProcessor:
                             WHEN status = 'filled' OR %s = 'filled' THEN 'filled'
                             WHEN %s > 0 THEN 'partially_filled'
                             WHEN %s = 'cancelled' THEN 'cancelled'
+                            WHEN %s = 'failed' THEN 'rejected'
                             ELSE status
                         END,
                         updated_at = NOW()
                     WHERE id = %s
                     """,
-                    (queue_status, target, queue_status, order_intent_id),
+                    (queue_status, target, queue_status, queue_status, order_intent_id),
                 )
+            from app.services.strategy_lifecycle import record_pending_order_outcome
+
+            if target > 0:
+                record_pending_order_outcome(cur, {**pending, "filled": target}, accepted=True)
+            elif status == "rejected" and pending.get("status") not in {"failed", "filled", "cancelled"}:
+                from app.services.pending_orders.error_classification import order_rejection_reason
+                record_pending_order_outcome(cur, pending, accepted=False,
+                                             reason=order_rejection_reason(event))
             cur.execute(
                 """
                 UPDATE qd_live_order_bindings
@@ -447,7 +481,9 @@ class ExecutionEventProcessor:
             market_type=market_type,
         )
         exchange_config = event.get("_exchange_config") or exchange_config
-        client = event.get("_client") or create_client(exchange_config, market_type=market_type)
+        client = event.get("_client") or create_client(
+            exchange_config, market_type=market_type, user_id=int(sc.get("user_id") or 0)
+        )
         fees, commission_quote = self._fees(event, client=client, symbol=symbol, price=price)
         fees, commission_quote = self._incremental_fees(event, posted, delta, fees, commission_quote)
         commission, commission_ccy = self._fee_storage(fees)
@@ -670,6 +706,9 @@ class ExecutionEventProcessor:
             if cumulative >= observed_previous and event.get("cumulative_average_price"):
                 avg = event["cumulative_average_price"]
             status = str(event.get("order_status") or "")
+            rejected = status == "rejected" and row.get("status") not in {"filled", "cancelled"}
+            if status == "rejected":
+                status = "cancelled"
             if cumulative + 1e-12 < observed_previous:
                 return
             if status not in {"filled", "cancelled"} and row.get("status") in {"filled", "cancelled"}:
@@ -702,6 +741,12 @@ class ExecutionEventProcessor:
         runner = event.get("_runner") or get_runner(strategy_id)
         if not runner:
             return
+        if rejected:
+            from app.utils.db_postgres import run_after_commit
+            from app.services.pending_orders.error_classification import order_rejection_reason
+
+            run_after_commit(runner.engine._record_order_error, str(row.get("purpose") or ""),
+                             RuntimeError(order_rejection_reason(event)))
         exchange_config = runner.exchange_config
         client = event.get("_client") or create_client(
             exchange_config, market_type=str(event.get("market_type") or "swap")
@@ -779,7 +824,7 @@ class ExecutionEventProcessor:
             exchange_id=event.get("exchange_id") or "",
             market_type=event.get("market_type") or "swap",
         )
-        client = create_client(cfg, market_type=event.get("market_type") or "swap")
+        client = create_client(cfg, market_type=event.get("market_type") or "swap", user_id=int(sc.get("user_id") or 0))
         event = complete_snapshot(prepare_event(event, client, cfg))
         with get_db_transaction():
             lock_strategy_fills(strategy_id)
@@ -855,7 +900,7 @@ class ExecutionEventProcessor:
             exchange_id=event.get("exchange_id") or "",
             market_type=event.get("market_type") or "spot",
         )
-        client = create_client(config, market_type=event.get("market_type") or "spot")
+        client = create_client(config, market_type=event.get("market_type") or "spot", user_id=int(event.get("user_id") or 0))
         event = complete_snapshot(prepare_event(event, client, config))
         with get_db_transaction():
             with get_db_connection() as db:
@@ -904,8 +949,8 @@ class ExecutionEventProcessor:
                         currency,
                         posted["quote"] + quote if quote is not None else current.get("commission_quote"),
                         json.dumps(raw),
-                        event.get("order_status"),
-                        event.get("order_status"),
+                        "cancelled" if event.get("order_status") == "rejected" else event.get("order_status"),
+                        "cancelled" if event.get("order_status") == "rejected" else event.get("order_status"),
                         trade_id,
                     ),
                 )

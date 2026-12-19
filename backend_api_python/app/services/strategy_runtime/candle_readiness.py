@@ -18,7 +18,7 @@ def expected_bar(member, frequency, now=None, frame=None):
         current = current.replace(tzinfo=timezone.utc)
     market = equity_data_market(str(member.get("market") or "Crypto"), member)
     seconds = timeframe_seconds(frequency)
-    if market in {"USStock", "HKStock"}:
+    if market in {"USStock", "HKStock", "CNStock", "AStock"}:
         if seconds == 86400:
             return equity_daily_bar_cutoff(market, current)
         if seconds == 604800:
@@ -47,7 +47,7 @@ def frame_covers_bar(frame, member, frequency, expected):
     if latest.tzinfo is not None:
         latest = latest.tz_convert("UTC").tz_localize(None)
     market = equity_data_market(str(member.get("market") or "Crypto"), member)
-    if market in {"USStock", "HKStock"} and timeframe_seconds(frequency) >= 86400:
+    if market in {"USStock", "HKStock", "CNStock", "AStock"} and timeframe_seconds(frequency) >= 86400:
         actual_day = equity_bar_session_date(latest, market)
         expected_day = equity_bar_session_date(expected, market)
         if timeframe_seconds(frequency) == 604800:
@@ -86,3 +86,42 @@ def candles_settling(candidates, frequency, frames, now=None):
     return signal_bar_targets(candidates, frequency, frames, current) != signal_bar_targets(
         candidates, frequency, frames, current - timedelta(seconds=2)
     )
+
+
+def missing_bar_failure(bundles, candidates, primary, frequency, now=None):
+    """Attribute an incomplete bundle to the first missing instrument and interval."""
+    from app.data_sources.errors import classify_market_data_failure
+
+    current = now or datetime.now(timezone.utc)
+    missing = [
+        (member, tf) for tf, batch in bundles.items() for member in candidates
+        if not frame_is_current(batch.get(str(member["key"])), member, tf, current)
+    ]
+    member, interval = missing[0] if missing else (primary, frequency)
+    return classify_market_data_failure(
+        "Incomplete K-line history: latest closed candle is not ready; "
+        + ", ".join(f"{item['key']}@{tf}" for item, tf in missing[:10]),
+        exchange_id=str(member.get("exchange_id") or ""),
+        market_type=str(member.get("market_type") or ""),
+        symbol=str(member.get("symbol") or ""), timeframe=interval,
+    )
+
+
+class BarRetry:
+    """Retry a just-closed bar promptly, then space out reads of the same gap."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.target = None
+        self.attempts = 0
+
+    def delay(self, target, poll, market):
+        if target != self.target:
+            self.reset()
+            self.target = target
+        self.attempts += 1
+        if market in {"Forex", "Futures"}:
+            return min(30.0, poll * 2 ** min(5, self.attempts - 1))
+        return min(poll, 2 ** min(5, self.attempts - 1))

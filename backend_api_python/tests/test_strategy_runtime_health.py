@@ -1,5 +1,31 @@
 from app.routes import strategy as strategy_routes
 from app.services.strategy_runtime import health
+import pytest
+
+
+@pytest.mark.parametrize("snapshot,status,expected", [
+    ({}, "stopped", "inactive"),
+    ({"runtime_lease_active": True}, "stopped", "stopping"),
+    ({"runtime_command_active": True}, "stopped", "stopping"),
+    ({"stop_pending": True}, "stopped", "stopping"),
+    ({"stop_pending": True}, "running", "stopping"),
+    ({"runtime_lease_active": False, "runtime_command_active": False, "stop_pending": False}, "stopped", "inactive"),
+])
+def test_stop_health_waits_for_actual_runtime_and_command_completion(snapshot, status, expected):
+    assert health._health_state(snapshot, strategy_status=status, now=100) == expected
+
+
+def test_health_loads_stop_commands_for_owned_strategy_snapshot(monkeypatch):
+    def query(sql, params):
+        if "FROM qd_strategy_commands AS command" in sql:
+            assert params == (20,)
+            return [{"strategy_id": 20, "stop_pending": True, "runtime_command_active": False}]
+        return []
+
+    monkeypatch.setattr(health, "_query", query)
+    snapshots = health.load_runtime_health([20], strategy_statuses={20: "stopped"})
+    assert snapshots[20]["health"] == "stopping"
+    assert snapshots[20]["stop_pending"] is True
 
 
 def test_strategy_rows_include_runtime_health(monkeypatch):
@@ -100,6 +126,7 @@ def test_runtime_heartbeat_persists_loop_latency(monkeypatch):
         price=64655.9,
         pending_signal_count=2,
         loop_latency_ms=41,
+        stage_latency_ms={"quotes": 17, "signals": 24},
     )
 
     assert saved["identity"] == {
@@ -110,6 +137,7 @@ def test_runtime_heartbeat_persists_loop_latency(monkeypatch):
     assert saved["values"]["last_heartbeat_at"] == 1784434455
     assert saved["values"]["loop_latency_ms"] == 41
     assert saved["values"]["latency_ms"] == 41
+    assert saved["values"]["stage_latency_ms"] == {"quotes": 17, "signals": 24}
 
 
 def test_runtime_heartbeat_coalesces_repeated_writes_but_persists_status_changes(monkeypatch):
@@ -138,7 +166,7 @@ def test_runtime_heartbeat_coalesces_repeated_writes_but_persists_status_changes
         "pending_signal_count": 0,
     }
     health.record_runtime_heartbeat(**common, price=100.0)
-    health.record_runtime_heartbeat(**common, price=101.0)
+    health.record_runtime_heartbeat(**common, price=101.0, stage_latency_ms={"quotes": 350})
     health.record_runtime_heartbeat(
         **common,
         price=101.0,
@@ -311,9 +339,12 @@ def test_active_lease_keeps_event_driven_idle_runtime_healthy():
         "last_heartbeat_at": 1_000,
         "trigger_mode": "closed_bar_event",
         "runtime_lease_active": True,
+        "runtime_ready": True,
     }
 
     assert health._health_state(snapshot, strategy_status="running", now=2_000) == "healthy"
+    snapshot["runtime_ready"] = False
+    assert health._health_state(snapshot, strategy_status="running", now=2_000) == "offline"
 
 
 def test_active_lease_does_not_hide_event_runtime_error():

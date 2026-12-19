@@ -95,6 +95,41 @@ def test_inflight_lookup_keeps_short_hedge_leg_independent(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("request_mode,run,mode,state,virtual,blocked", [
+    ("signal", 41, "signal", "sent", "limit", False),
+    ("signal", 0, "signal", "sent", "limit", True),
+    ("signal", 42, "signal", "sent", "limit", True),
+    ("signal", 43, "signal", "sent", "limit", True),
+    ("signal", 41, "signal", "processing", "limit", True),
+    ("signal", 41, "signal", "sent", "market", True),
+    ("signal", 41, "signal", "sent", None, True),
+    ("signal", 41, "live", "sent", "limit", True),
+    ("live", 41, "signal", "sent", "limit", True),
+])
+def test_previous_run_virtual_limits_do_not_block_signal_exits(
+    monkeypatch, request_mode, run, mode, state, virtual, blocked,
+):
+    import sqlite3
+
+    with sqlite3.connect(":memory:") as con:
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE pending_orders(id, strategy_id, symbol, signal_type, status, execution_mode, strategy_run_id)")
+        con.execute("CREATE TABLE qd_strategy_virtual_orders(pending_order_id, strategy_id, strategy_run_id, status, order_type)")
+        con.execute("INSERT INTO pending_orders VALUES(9,7,'BTC/USDT','open_long',?,?,?)", (state, mode, run))
+        if virtual:
+            con.execute("INSERT INTO qd_strategy_virtual_orders VALUES(9,7,?,'open',?)", (run, virtual))
+
+        class Cursor(_Cursor):
+            def execute(self, sql, params):
+                row = con.execute(sql.replace("%s", "?"), params).fetchone()
+                self.row = dict(row) if row else {}
+
+        monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(Cursor(None)))
+        order = _request("close_long", execution_mode=request_mode)
+        assert StrategyV2OrderGateway().has_inflight(order) is blocked
+    con.close()
+
+
 def test_signal_grid_limits_allow_parallel_price_levels_without_database_lookup(monkeypatch):
     monkeypatch.setattr(
         live_execution,
@@ -127,6 +162,7 @@ def test_live_grid_limits_keep_position_lane_serialization(monkeypatch):
 
 
 def test_submit_does_not_reconsider_an_ai_rejected_signal(monkeypatch):
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(_Cursor({})))
     class _IntentService:
         def __init__(self, **_kwargs):
             pass
@@ -361,3 +397,76 @@ def test_guard_is_shared_across_venues_and_scoped_to_credential(monkeypatch, exc
     assert StrategyV2OrderGateway()._exit_size_retry_deferred(request) is True
     assert cursor.params[-2:] == (exchange_id, 25)
     assert "COALESCE(credential_id, 0) = %s" in cursor.query
+
+
+@pytest.mark.parametrize("error", ["brokerAccounts.forthright.belowBoardLot", "positionOwnership.noStrategyInventory",
+                                  "forthright_exception:brokerAccounts.forthright.belowBoardLot"])
+@pytest.mark.parametrize("age,deferred", [(0, True), (5, True), (59, True), (60, False), (600, False)])
+def test_broker_cap_rechecks_after_cooldown_even_across_restart(monkeypatch, error, age, deferred):
+    cursor = _Cursor(_size_failure(last_error=error, failure_age_seconds=age))
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(cursor))
+    for run_id in (42, 43):
+        request = _request("close_long", strategy_run_id=run_id, exchange_id="forthright", credential_id=1177)
+        assert StrategyV2OrderGateway()._exit_size_retry_deferred(request) is deferred
+    assert "NOW() - updated_at" in cursor.query
+    assert cursor.params[-2:] == ("forthright", 1177)
+
+
+def test_broker_cap_does_not_create_forty_new_orders_on_risk_ticks(monkeypatch):
+    cursor = _Cursor(_size_failure(last_error="brokerAccounts.forthright.belowBoardLot", failure_age_seconds=5))
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(cursor))
+    monkeypatch.setattr(live_execution, "OrderIntentService", lambda **kw: pytest.fail("must not create intent"))
+    for timestamp in range(40):
+        assert StrategyV2OrderGateway().submit(_request("close_long", signal_timestamp=timestamp)) is None
+    assert not StrategyV2OrderGateway()._exit_size_retry_deferred(_request("close_long", quantity=0.02))
+
+
+@pytest.mark.parametrize("mode,venue", [("signal", "forthright"), ("live", "alpaca"), ("live", "okx")])
+def test_forthright_auth_gate_does_not_apply_to_other_routes(monkeypatch, mode, venue):
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(_Cursor({})))
+    monkeypatch.setattr(live_execution, "authorization_block_reason", lambda **_: pytest.fail("wrong route"))
+    monkeypatch.setattr(StrategyV2OrderGateway, "_exit_size_retry_deferred", lambda *_: False)
+    def reached_intent(**_):
+        raise RuntimeError("intent reached")
+    monkeypatch.setattr(live_execution, "OrderIntentService", reached_intent)
+    with pytest.raises(RuntimeError, match="intent reached"):
+        StrategyV2OrderGateway().submit(_request(exchange_id=venue, credential_id=18, execution_mode=mode))
+
+
+@pytest.mark.parametrize("age,deferred", [(0, True), (59, True), (60, False), (600, False)])
+def test_client_outage_cooldown_survives_restart_and_quantity_change(monkeypatch, age, deferred):
+    cursor = _Cursor(_size_failure(
+        last_error="create_client_failed:brokerAccounts.forthright.serviceUnavailable",
+        failure_age_seconds=age, payload_json="",
+    ))
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(cursor))
+    for run_id in (42, 43):
+        request = _request("close_long", strategy_run_id=run_id, quantity=52.0276,
+                           symbol="CPRT", exchange_id="forthright", credential_id=1177)
+        assert StrategyV2OrderGateway()._exit_size_retry_deferred(request) is deferred
+    assert cursor.params[-2:] == ("forthright", 1177)
+
+
+def test_client_outage_blocks_new_intents_on_repeated_risk_ticks(monkeypatch):
+    cursor = _Cursor(_size_failure(
+        last_error="create_client_failed:brokerAccounts.forthright.serviceUnavailable",
+        failure_age_seconds=5,
+    ))
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(cursor))
+    monkeypatch.setattr(live_execution, "OrderIntentService", lambda **kw: pytest.fail("must not create intent"))
+    for timestamp in range(98):
+        assert StrategyV2OrderGateway().submit(_request("close_long", signal_timestamp=timestamp)) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"status": "sent"}, {"status": "submit_unknown"}, {"status": "filled"},
+    {"filled": 0.001}, {"signal_type": "open_long"},
+    {"last_error": "forthright_order_exception:read timed out"},
+    {"last_error": "brokerAccounts.forthright.executionUnknown"},
+])
+def test_client_outage_guard_does_not_replace_submission_reconciliation(monkeypatch, changes):
+    row = _size_failure(last_error="create_client_failed:brokerAccounts.forthright.serviceUnavailable",
+                        failure_age_seconds=5)
+    row.update(changes)
+    monkeypatch.setattr(live_execution, "get_db_connection", lambda: _Db(_Cursor(row)))
+    assert not StrategyV2OrderGateway()._exit_size_retry_deferred(_request("close_long"))

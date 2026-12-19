@@ -87,6 +87,8 @@ def detect_memory_candidates(message: str, language: str) -> list[dict]:
 
 
 def ensure_tables(cur) -> None:
+    # Concurrent first requests can race on system catalogs even with IF NOT EXISTS.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('qd_ai_copilot_schema:' || current_schema(), 0))")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS qd_ai_copilot_sessions (
@@ -287,6 +289,12 @@ def insert_message(
     referenced_report_id: int | None = None,
     intent: str | None = None,
 ) -> int:
+    if role == 'assistant':
+        from app.services.ai_token_meter import current_receipt
+        receipt = current_receipt()
+        if receipt:
+            actions = [a for a in (actions or []) if a.get('type') != 'ai_usage_receipt']
+            actions.append({'type': 'ai_usage_receipt', 'payload': receipt})
     cur.execute(
         """
         INSERT INTO qd_ai_copilot_messages
@@ -322,7 +330,7 @@ def load_recent_messages(cur, session_id: int, limit: int = 12) -> list[dict]:
                report_target_json, report_error, report_error_tone,
                referenced_report_id, intent, created_at
         FROM qd_ai_copilot_messages
-        WHERE session_id = ?
+        WHERE session_id = ? AND intent IS DISTINCT FROM 'interrupted'
         ORDER BY id DESC
         LIMIT ?
         """,
@@ -390,6 +398,18 @@ def clear_session_summary(cur, user_id: int, session_id: int) -> bool:
     return int(getattr(cur, "rowcount", 0) or 0) > 0
 
 
+def load_report_messages(cur, user_id: int, session_id: int, before_message_id: int) -> list[dict]:
+    cur.execute(
+        """SELECT id, report_json, report_target_json, created_at
+        FROM qd_ai_copilot_messages
+        WHERE user_id = ? AND session_id = ? AND id < ?
+          AND role = 'assistant' AND report_json IS NOT NULL
+        ORDER BY id DESC LIMIT 12""",
+        (int(user_id), int(session_id), int(before_message_id)),
+    )
+    return [row_to_dict(row) for row in (cur.fetchall() or [])]
+
+
 def get_report_message(cur, user_id: int, session_id: int, message_id: int) -> dict | None:
     cur.execute(
         """
@@ -437,12 +457,27 @@ def insert_request_usage(cur, **values: Any) -> int:
     return int(row["id"] if isinstance(row, dict) else row[0])
 
 
+def prepare_request_usage(cur, request_id: int, usage: dict, meta: dict) -> None:
+    cur.execute(
+        """
+        UPDATE qd_ai_copilot_requests
+        SET input_chars=?, estimated_input_tokens=?, history_message_count=?, summary_version=?,
+            memory_count=?, report_message_id=?, context_truncated=?, updated_at=NOW()
+        WHERE id=? AND finish_reason='accepted'
+        """,
+        (int(usage.get("input_chars") or 0), int(usage.get("estimated_input_tokens") or 0),
+         int(usage.get("history_message_count") or 0), int(meta.get("summary_version") or 0),
+         int(meta.get("memory_count") or 0), meta.get("report_message_id"),
+         bool(usage.get("context_truncated")), request_id),
+    )
+
+
 def update_request_usage(cur, request_id: int, **values: Any) -> None:
     cur.execute(
         """
         UPDATE qd_ai_copilot_requests
         SET estimated_output_tokens = ?, finish_reason = ?, updated_at = NOW()
-        WHERE id = ?
+        WHERE id = ? AND finish_reason = 'accepted'
         """,
         (
             int(values.get("estimated_output_tokens") or 0),

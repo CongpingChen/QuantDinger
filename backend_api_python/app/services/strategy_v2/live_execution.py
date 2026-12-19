@@ -8,7 +8,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from app.services.pending_orders.error_classification import exit_size_rejection_kind
+from app.services.openapi_brokers.forthright_authorization import authorization_block_reason
+from app.services.pending_orders.error_classification import exit_retry_rejection_kind
 from app.services.strategy_runtime.order_intents import OrderIntentService
 from app.services.strategy_runtime.signals import StrategySignal
 from app.utils.db import get_db_connection
@@ -145,16 +146,31 @@ class StrategyV2OrderGateway:
             if lane == "long"
             else ("open_short", "add_short", "reduce_short", "close_short")
         )
+        # The virtual matcher only consumes orders belonging to its own run.
+        # Keep ambiguous submissions and all real orders serialized across restarts.
+        run_id = int(request.strategy_run_id or 0)
+        exclude_old_limits = request.execution_mode == "signal" and run_id > 0
+        virtual_filter = """
+                  AND NOT EXISTS (
+                      SELECT 1 FROM qd_strategy_virtual_orders vo
+                      WHERE po.execution_mode = 'signal' AND po.status = 'sent'
+                        AND po.strategy_run_id > 0 AND po.strategy_run_id < %s
+                        AND vo.pending_order_id = po.id AND vo.strategy_id = po.strategy_id
+                        AND vo.strategy_run_id = po.strategy_run_id
+                        AND vo.status = 'open' AND vo.order_type = 'limit'
+                  )
+        """ if exclude_old_limits else ""
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
-                SELECT id
-                FROM pending_orders
+                f"""
+                SELECT po.id
+                FROM pending_orders po
                 WHERE strategy_id = %s
                   AND symbol = %s
                   AND signal_type IN (%s, %s, %s, %s)
                   AND status IN (%s, %s, %s, %s, %s)
+                  {virtual_filter}
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -163,6 +179,7 @@ class StrategyV2OrderGateway:
                     str(request.symbol or ""),
                     *lane_actions,
                     *self._ACTIVE_PENDING_STATUSES,
+                    *((run_id,) if exclude_old_limits else ()),
                 ),
             )
             row = cur.fetchone() or {}
@@ -172,6 +189,12 @@ class StrategyV2OrderGateway:
     def submit(self, request: LiveOrderRequest) -> int | None:
         request = self._validate(request)
         self._assert_runtime_fence(request)
+        if self._failure_circuit_open(request):
+            return None
+        if (request.execution_mode == "live" and request.exchange_id == "forthright"
+                and request.credential_id > 0
+                and authorization_block_reason(user_id=request.user_id, credential_id=request.credential_id)):
+            return None
         if self._exit_size_retry_deferred(request):
             return None
         if (
@@ -360,10 +383,35 @@ class StrategyV2OrderGateway:
             db.commit()
             cur.close()
         pending_id = int(row.get("id") or 0)
+        if pending_id:
+            from app.services.pending_orders.wakeup import notify_order_enqueued
+
+            notify_order_enqueued(request, pending_id)
         return pending_id or self._pending_id(key)
 
+    @staticmethod
+    def _failure_circuit_open(request: LiveOrderRequest) -> bool:
+        if request.execution_mode != "live" or request.strategy_run_id <= 0:
+            return False
+        with get_db_connection() as db:
+            cur = db.cursor()
+            try:
+                cur.execute(
+                    """SELECT state.state_json FROM strategy_runtime_state state
+                       JOIN strategy_runs run ON run.id = state.strategy_run_id AND run.strategy_id = state.strategy_id
+                       WHERE state.strategy_id = %s AND state.strategy_run_id = %s AND run.user_id = %s
+                         AND state.state_key = 'exchange_failures'""",
+                    (request.strategy_id, request.strategy_run_id, request.user_id),
+                )
+                state = (cur.fetchone() or {}).get("state_json") or {}
+                if isinstance(state, str):
+                    state = json.loads(state)
+                return int(state.get("count") or 0) >= 5
+            finally:
+                cur.close()
+
     def _exit_size_retry_deferred(self, request: LiveOrderRequest) -> bool:
-        """Skip an unchanged rejected exit; elapsed time never retries a tail."""
+        """Suppress rejected tails and pace recoverable pre-submit exit failures."""
         if (request.execution_mode != "live"
                 or not request.action.startswith(("close_", "reduce_"))
                 or not math.isfinite(request.quantity) or request.quantity <= 0):
@@ -373,7 +421,8 @@ class StrategyV2OrderGateway:
             cur = db.cursor()
             cur.execute(
                 """
-                SELECT status, signal_type, amount, filled, last_error, payload_json
+                SELECT status, signal_type, amount, filled, last_error, payload_json,
+                       EXTRACT(EPOCH FROM (NOW() - updated_at)) AS failure_age_seconds
                 FROM pending_orders
                 WHERE user_id = %s AND strategy_id = %s AND symbol = %s AND market_type = %s
                   AND execution_mode = 'live' AND signal_type IN (%s, %s, %s, %s)
@@ -388,16 +437,28 @@ class StrategyV2OrderGateway:
             cur.close()
         if row.get("status") != "failed" or not str(row.get("signal_type") or "").startswith(("close_", "reduce_")):
             return False
-        if not exit_size_rejection_kind(row.get("last_error")):
+        kind = exit_retry_rejection_kind(row.get("last_error"))
+        if not kind:
             return False
         try:
+            if float(row.get("filled") or 0) != 0:
+                return False
+            if kind == "client_unavailable":
+                # A new quantity or runtime does not restore broker connectivity.
+                return float(row.get("failure_age_seconds") or 0) < 60
             payload = row.get("payload_json")
             if isinstance(payload, str):
                 payload = json.loads(payload)
-            if not isinstance(payload, dict) or float(row.get("filled") or 0) != 0:
+            if not isinstance(payload, dict):
                 return False
             quantity = float(payload.get("amount", row.get("amount")) or 0)
-            return math.isclose(quantity, request.quantity, rel_tol=1e-9, abs_tol=0)
+            if not math.isclose(quantity, request.quantity, rel_tol=1e-9, abs_tol=0):
+                return False
+            # These errors can reflect a cap of the original requested amount,
+            # not dust. Allow fresh ownership checks without a poll-rate storm.
+            if kind in {"board_lot", "inventory"}:
+                return float(row.get("failure_age_seconds") or 0) < 60
+            return True
         except (TypeError, ValueError, OverflowError):
             return False
 

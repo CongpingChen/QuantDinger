@@ -1,11 +1,7 @@
-"""
-期货数据源
-支持：
-1. 加密货币期货（Binance Futures native REST）
-2. 传统期货（三级降级: Twelve Data → yfinance → Tiingo(贵金属)）
-"""
+"""Fetch crypto futures from Binance and conventional futures from market data providers."""
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 import os
 import requests
 import yfinance as yf
@@ -64,7 +60,7 @@ _TIINGO_TIMEFRAME_MAP = {
 
 
 class FuturesDataSource(BaseDataSource):
-    """期货数据源"""
+    """Fetch futures contract data."""
     
     name = "Futures"
     
@@ -82,12 +78,12 @@ class FuturesDataSource(BaseDataSource):
     CRYPTO_TIMEFRAME_MAP = CryptoPublicConfig.TIMEFRAME_MAP
     
     YF_SYMBOLS = {
-        'GC': 'GC=F',   # 黄金期货
-        'SI': 'SI=F',   # 白银期货
-        'CL': 'CL=F',   # 原油期货
-        'NG': 'NG=F',   # 天然气期货
-        'ZC': 'ZC=F',   # 玉米期货
-        'ZW': 'ZW=F',   # 小麦期货
+        'GC': 'GC=F',   # Gold
+        'SI': 'SI=F',   # Silver
+        'CL': 'CL=F',   # Crude oil
+        'NG': 'NG=F',   # Natural gas
+        'ZC': 'ZC=F',   # Corn
+        'ZW': 'ZW=F',   # Wheat
     }
     
     def __init__(self):
@@ -170,6 +166,7 @@ class FuturesDataSource(BaseDataSource):
             last = None
             source = "yfinance"
             timestamp = None
+            previous = None
             try:
                 last = getattr(t, "fast_info", {}).get("last_price")
             except Exception:
@@ -180,11 +177,17 @@ class FuturesDataSource(BaseDataSource):
                     last = float(hist["Close"].iloc[-1])
                     source = "kline_1d"
                     timestamp = int(hist.index[-1].timestamp())
+                    if exact and len(hist) >= 2 and hist.index[-2].date() < hist.index[-1].date():
+                        previous = float(hist["Close"].iloc[-2])
             if exact:
                 metadata = t.history_metadata or {}
                 if metadata.get("symbol") != yf_symbol or metadata.get("instrumentType") != "FUTURE":
                     return {"symbol": symbol, "last": 0.0}
-            return {"symbol": yf_symbol, "last": float(last or 0.0), "source": source, "timestamp": timestamp}
+            quote = {"symbol": yf_symbol, "last": float(last or 0.0), "source": source, "timestamp": timestamp}
+            if previous is not None and isfinite(previous) and previous > 0 and isfinite(last):
+                change = last - previous
+                quote.update(previousClose=previous, change=change, changePercent=change / previous * 100)
+            return quote
         except Exception:
             return {"symbol": symbol, "last": 0.0}
 
@@ -218,7 +221,7 @@ class FuturesDataSource(BaseDataSource):
             return None
 
     def _get_timeframe_seconds(self, timeframe: str) -> int:
-        """获取时间周期对应的秒数"""
+        """Return the duration of a bar in seconds."""
         return TIMEFRAME_SECONDS.get(timeframe, 86400)
     
     def get_kline(
@@ -229,15 +232,9 @@ class FuturesDataSource(BaseDataSource):
         before_time: Optional[int] = None,
         after_time: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        获取期货K线数据
-        
-        Args:
-            symbol: 期货合约代码
-            timeframe: 时间周期
-            limit: 数据条数
-            before_time: 结束时间戳
-            after_time: 预留与基类一致（当前期货链路未使用）
+        """Return up to limit bars for the requested interval preceding before_time.
+
+        The after_time argument is reserved for compatibility with the base adapter.
         """
         _ = after_time
         feed = dated_future_feed(symbol, required=is_dated_future(symbol), allow_default=True)

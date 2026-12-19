@@ -270,14 +270,21 @@ def fetch_us_stock_symbols() -> List[SymbolMasterRow]:
         "P": "NYSE Arca",
         "Z": "Cboe BZX",
         "V": "IEX",
+        "F": "Texas Stock Exchange",
+        "M": "NYSE Texas",
     }
     for item in other_rows:
         symbol = _clean_symbol(item.get("ACT Symbol"))
         name = _clean_text(item.get("Security Name"))
-        exchange = exchange_map.get(_clean_symbol(item.get("Exchange")), _clean_symbol(item.get("Exchange")))
-        if exchange not in exchange_map.values():
-            raise ValueError("Unknown exchange in Nasdaq symbol directory")
         test_issue = _clean_symbol(item.get("Test Issue"))
+        if test_issue == "Y":
+            continue
+        exchange_code = _clean_symbol(item.get("Exchange"))
+        exchange = exchange_map.get(exchange_code)
+        if exchange is None:
+            raise ValueError(
+                f"Unknown exchange in Nasdaq symbol directory: code={exchange_code[:16]!r}, symbol={symbol[:32]!r}"
+            )
         etf = _clean_symbol(item.get("ETF"))
         if symbol and name and test_issue != "Y":
             rows.append(
@@ -291,7 +298,8 @@ def fetch_us_stock_symbols() -> List[SymbolMasterRow]:
                 )
             )
 
-    return EquitySymbolSnapshot(_unique_rows(rows), "USStock", ("NASDAQ", *exchange_map.values()))
+    # Older imports stored these formerly unmapped codes as exchange names.
+    return EquitySymbolSnapshot(_unique_rows(rows), "USStock", ("NASDAQ", *exchange_map.values(), "F", "M"))
 
 
 def fetch_crypto_symbols_with_diagnostics():
@@ -991,7 +999,17 @@ def sync_symbol_master(markets: Optional[Sequence[str]] = None) -> Dict[str, Dic
             rows = fetcher()
             written = upsert_symbol_master(rows)
             stats[market] = {"ok": True, "rows": len(rows), "upserted": written}
+            if market == "HKStock":
+                try:
+                    from app.services.market.names import persist_chinese_names
+                    stats[market]["localized_names"] = persist_chinese_names(fetch_hk_stock_symbols_akshare())
+                except Exception as exc:
+                    logger.warning("HK name enrichment unavailable; retaining stored names: %s", exc)
+                    stats[market]["localized_names_error"] = type(exc).__name__
         except Exception as e:
             logger.warning("symbol master sync failed market=%s: %s", market, e)
             stats[market] = {"ok": False, "error": str(e), "rows": 0}
+            from app.services.market.hk_board_lots import HKEXDirectoryDateError
+            if isinstance(e, HKEXDirectoryDateError):
+                stats[market].update(error_code=e.error_code, error_params=e.error_params)
     return stats

@@ -90,6 +90,7 @@ class GridEngine:
             if str(index).lstrip("-").isdigit()
         }
         self._consecutive_order_errors = 0
+        self._order_errors_by_purpose = {}
         self._stop_requested = False
         self._stop_reason = ""
         self._last_initial_attempt_ts = 0.0
@@ -97,6 +98,7 @@ class GridEngine:
         self._initial_market_attempts = 0
         self._initial_market_max_attempts = 3
         self._last_entry_order_ts = 0.0
+        self._entry_funds_retry_at = 0.0
         self._entry_ownership_cache: Dict[str, Tuple[float, bool, Dict[str, Any]]] = {}
         self._ownership_check_errors: set[str] = set()
         self._exchange_open_orders_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
@@ -123,18 +125,25 @@ class GridEngine:
             purpose,
             msg,
         )
-        from app.services.strategy_lifecycle import is_recoverable_position_error
+        from app.services.strategy_lifecycle import counts_toward_order_failure_stop
+        from app.services.pending_orders.error_classification import classify_exchange_order_error
 
-        recoverable = is_recoverable_position_error(msg)
+        side, _, action = purpose.partition("_")
+        if action == "entry" and classify_exchange_order_error(msg)["category"] == "insufficient_funds":
+            # One margin rejection applies to the remaining entry cells as well.
+            # Never delay exits, ownership checks or the existing failure circuit.
+            self._entry_funds_retry_at = time.time() + 10.0
+        signal = f"{'close' if action == 'exit' else 'open'}_{side}"
+        recoverable = not counts_toward_order_failure_stop(msg, signal)
         lower_msg = msg.lower()
         if "-2022" in lower_msg or "reduceonly order is rejected" in lower_msg:
             self._exchange_open_orders_cache = None
             self._last_reduce_only_conflict_ts = time.time()
         append_strategy_log(self.strategy_id, "warning" if recoverable else "error", f"Grid limit failed {purpose}: {msg}")
         if recoverable:
-            self._consecutive_order_errors = 0
             return
-        self._consecutive_order_errors += 1
+        self._order_errors_by_purpose[purpose] = self._order_errors_by_purpose.get(purpose, 0) + 1
+        self._consecutive_order_errors = self._order_errors_by_purpose[purpose]
         try:
             from app.services.strategy_lifecycle import maybe_auto_stop_on_exchange_error
 
@@ -168,6 +177,10 @@ class GridEngine:
             init_cap = cell_budget if self.cfg.grid_count_unit == "cells" else cell_budget * 2
         return init_cap
 
+    def _record_order_success(self, purpose: str) -> None:
+        self._order_errors_by_purpose.pop(purpose, None)
+        self._consecutive_order_errors = max(self._order_errors_by_purpose.values(), default=0)
+
     def _grid_budget_usdt(self, cell_index: Optional[int] = None) -> float:
         if cell_index is not None and 0 <= int(cell_index) < len(self.cfg.cell_budget_pcts):
             pct = max(0.0, float(self.cfg.cell_budget_pcts[int(cell_index)] or 0.0))
@@ -198,11 +211,22 @@ class GridEngine:
             "stop_reason": str(self._stop_reason or ""),
             "last_market_price": float(self._last_market_price or 0.0),
             "consecutive_order_errors": int(self._consecutive_order_errors or 0),
+            "order_errors_by_purpose": dict(self._order_errors_by_purpose),
+            "entry_funds_retry_at": self._entry_funds_retry_at,
         }
 
     def restore_actor_snapshot(self, state: Dict[str, Any]) -> None:
         if not isinstance(state, dict) or not state:
             return
+        errors = state.get("order_errors_by_purpose") or {}
+        retry_at = state.get("entry_funds_retry_at")
+        if isinstance(retry_at, (float, int)) and math.isfinite(retry_at):
+            self._entry_funds_retry_at = min(retry_at, time.time() + 10.0)
+        if isinstance(errors, dict):
+            self._order_errors_by_purpose = {
+                str(key): max(0, int(value)) for key, value in errors.items()
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
         self._bootstrapped = bool(state.get("bootstrapped", self._bootstrapped))
         self._initial_done = bool(state.get("initial_done", self._initial_done))
         self._paused_entries = bool(state.get("paused_entries", self._paused_entries))
@@ -1341,6 +1365,8 @@ class GridEngine:
         if entry_sides and not any(allowed_sides.values()):
             return 0
         now = time.time()
+        if now < self._entry_funds_retry_at:
+            return 0
         if self.cfg.order_frequency > 0 and self._last_entry_order_ts > 0:
             if now - self._last_entry_order_ts < float(self.cfg.order_frequency):
                 return 0
@@ -1935,6 +1961,8 @@ class GridEngine:
     ) -> bool:
         if self._stop_requested:
             return False
+        if not reduce_only and purpose.endswith("_entry") and time.time() < self._entry_funds_retry_at:
+            return False
         px = float(price or 0)
         if px <= 0:
             return False
@@ -2103,7 +2131,6 @@ class GridEngine:
                 "info",
                 f"Grid limit {purpose} {side} cell={cell.index} @ {px:.4f} qty={qty:.6f}",
             )
-            self._consecutive_order_errors = 0
             return True
         except Exception as e:
             context = (
@@ -2173,6 +2200,8 @@ class GridEngine:
             fees_by_ccy=fees_by_ccy,
             strategy_run_id=int(getattr(self, "strategy_run_id", 0) or 0),
         )
+        if float(filled_qty or 0) > 0:
+            run_after_commit(self._record_order_success, str(order.purpose or ""))
         _, cells = self._levels_and_cells()
         cell_map = {c.index: c for c in cells}
         cell = cell_map.get(int(order.cell_index))

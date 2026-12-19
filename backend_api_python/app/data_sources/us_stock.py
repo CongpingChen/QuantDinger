@@ -1,7 +1,5 @@
-"""
-美股数据源
-使用 yfinance 和 finnhub 获取数据
-"""
+"""US equity market data from yfinance and Finnhub."""
+import math
 import os
 import threading
 import time
@@ -10,10 +8,11 @@ from datetime import datetime, timedelta, timezone
 
 import yfinance as yf
 import pandas as pd
-import requests
+from app.utils.market_http import public_get
 
 from app.data_sources.base import BaseDataSource
-from app.data_sources.quote_time import quote_timestamp
+from app.observability.market import market_read, report, failure_reason
+from app.data_sources.quote_time import observation_time, quote_timestamp
 from app.utils.logger import get_logger
 from app.config import APIKeys
 
@@ -21,7 +20,7 @@ logger = get_logger(__name__)
 
 
 class USStockDataSource(BaseDataSource):
-    """美股数据源"""
+    """Fetch US equity quotes and bars."""
     
     name = "USStock/yfinance"
     _quote_batch_lock = threading.RLock()
@@ -29,6 +28,7 @@ class USStockDataSource(BaseDataSource):
     _quote_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
     _quote_pending: set[str] = set()
     _quote_batch_inflight = False
+    _fallback_cursor = ""
     _finnhub_lock = threading.Lock()
     _finnhub_next_request_at = 0.0
     _finnhub_blocked_until = 0.0
@@ -144,6 +144,7 @@ class USStockDataSource(BaseDataSource):
         with cls._quote_condition:
             cls._quote_cache.clear()
             cls._quote_pending.clear()
+            cls._fallback_cursor = ""
             cls._quote_batch_inflight = False
             cls._quote_condition.notify_all()
         with cls._finnhub_lock:
@@ -207,27 +208,21 @@ class USStockDataSource(BaseDataSource):
             with self._quote_condition:
                 batch_symbols = sorted(self._quote_pending)
                 self._quote_pending.clear()
+            fresh_quotes = {}
             try:
-                fresh_quotes = (
-                    self._fetch_yfinance_batch_quotes(batch_symbols)
-                    if len(batch_symbols) > 1
-                    else {}
-                )
-                for symbol in batch_symbols:
-                    if symbol not in fresh_quotes:
-                        fresh_quotes[symbol] = self._fetch_ticker(symbol)
-            except Exception as exc:
-                logger.warning("US stock quote batch failed: %s", exc)
-                fresh_quotes = {
-                    symbol: {"last": 0, "symbol": symbol}
-                    for symbol in batch_symbols
-                }
+                if len(batch_symbols) > 1:
+                    try:
+                        fresh_quotes = dict(self._fetch_yfinance_batch_quotes(batch_symbols) or {})
+                    except Exception as exc:
+                        logger.warning("US stock batch unavailable (%s)", type(exc).__name__)
+                self._fill_quote_gaps(batch_symbols, fresh_quotes)
             finally:
                 with self._quote_condition:
                     success_expiry = time.monotonic() + self._quote_cache_ttl()
                     failure_expiry = time.monotonic() + 2.0
                     for symbol in batch_symbols:
-                        quote = dict(fresh_quotes.get(symbol) or {})
+                        quote = fresh_quotes.get(symbol)
+                        quote = dict(quote) if self._valid_quote(quote) else {"last": 0}
                         quote.setdefault("symbol", symbol)
                         expires_at = (
                             success_expiry
@@ -235,6 +230,7 @@ class USStockDataSource(BaseDataSource):
                             else failure_expiry
                         )
                         self._quote_cache[symbol] = (expires_at, quote)
+                    self._quote_pending.difference_update(batch_symbols)
                     self.__class__._quote_batch_inflight = False
                     self._quote_condition.notify_all()
 
@@ -246,7 +242,69 @@ class USStockDataSource(BaseDataSource):
                 if (cached := self._quote_cache.get(symbol)) and cached[0] > now
             }
 
-    def _fetch_yfinance_batch_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+    @staticmethod
+    def _valid_quote(quote):
+        try:
+            price = float(quote.get("last")) if isinstance(quote, dict) else 0
+            return math.isfinite(price) and price > 0
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _fill_quote_gaps(self, symbols, quotes):
+        from app.services.market_schedule import equity_order_session_error
+        from app.services.strategy_runtime.price_freshness import equity_quote_max_age_seconds
+
+        now = time.time()
+        limit = equity_quote_max_age_seconds()
+        stale = []
+        missing = []
+        for symbol in symbols:
+            quote = quotes.get(symbol)
+            if not self._valid_quote(quote):
+                missing.append(symbol)
+            elif quote.get("stale") or (
+                "quote_time" in quote and not 0 <= now - observation_time(quote) <= limit
+            ):
+                stale.append(symbol)
+        # A bulk outage must not turn into hundreds of serial provider calls.
+        # Rotate through the sorted symbols so the first failures cannot starve others.
+        if len(missing) > 4:
+            cursor = self.__class__._fallback_cursor
+            offset = next((i for i, item in enumerate(missing) if item > cursor), 0)
+            missing = (missing[offset:] + missing[:offset])[:4]
+            self.__class__._fallback_cursor = missing[-1]
+        if stale and len(missing) < 4 and not equity_order_session_error("USStock"):
+            offset = (int(now / self._quote_cache_ttl()) * 4) % len(stale)
+            missing.extend((stale[offset:] + stale[:offset])[:4 - len(missing)])
+        for symbol in missing:
+            try:
+                fallback = self._fetch_ticker(symbol)
+                if not self._valid_quote(fallback):
+                    continue
+                if (fallback.get("quote_source") in {"finnhub:quote", "nasdaq:quote"}
+                        and not 0 <= time.time() - observation_time(fallback) <= limit
+                        and not equity_order_session_error("USStock")):
+                    try:
+                        alternate = self._fetch_yahoo_chart_quote(symbol)
+                    except Exception as exc:
+                        logger.debug("Alternate US quote unavailable (%s)", type(exc).__name__)
+                        alternate = None
+                    if (self._valid_quote(alternate) and not alternate.get("stale")
+                            and 0 <= time.time() - observation_time(alternate) <= limit):
+                        fallback = alternate
+                old = quotes.get(symbol)
+                if not self._valid_quote(old) or (
+                    not fallback.get("stale") and 0 <= time.time() - observation_time(fallback) <= limit
+                ):
+                    quotes[symbol] = fallback
+            except Exception as exc:
+                logger.warning("US quote fallback failed for %s (%s)", symbol, type(exc).__name__)
+
+    def get_regular_tickers(self, symbols):
+        """Request only regular-session marks, independently of extended-hours ticks."""
+        return self._fetch_yfinance_batch_quotes(symbols, prepost=False)
+
+    def _fetch_yfinance_batch_quotes(self, symbols: List[str], *, prepost=True) -> Dict[str, Dict[str, Any]]:
         """Fetch the latest minute for several US symbols through one batch API."""
         if not symbols:
             return {}
@@ -254,6 +312,7 @@ class USStockDataSource(BaseDataSource):
             self._yahoo_symbol(symbol): symbol
             for symbol in symbols
         }
+        started = time.perf_counter()
         try:
             frame = yf.download(
                 list(yahoo_to_source),
@@ -261,15 +320,17 @@ class USStockDataSource(BaseDataSource):
                 interval="1m",
                 group_by="ticker",
                 auto_adjust=False,
-                prepost=True,
+                prepost=prepost,
                 progress=False,
                 threads=True,
                 timeout=8,
             )
         except Exception as exc:
+            report("yahoo", "minute_batch", failure_reason(exc), time.perf_counter() - started)
             logger.debug("yfinance batch quote failed; using provider fallbacks: %s", exc)
             return {}
         if frame is None or frame.empty:
+            report("yahoo", "minute_batch", "empty", time.perf_counter() - started)
             return {}
         output: Dict[str, Dict[str, Any]] = {}
         for yahoo_symbol, source_symbol in yahoo_to_source.items():
@@ -312,6 +373,8 @@ class USStockDataSource(BaseDataSource):
                 "open": open_price,
                 "previousClose": previous_close,
             }
+        outcome = "empty" if not output else "partial" if len(output) < len(yahoo_to_source) else "ok"
+        report("yahoo", "minute_batch", outcome, time.perf_counter() - started)
         return output
 
     def get_ticker(self, symbol: str) -> Dict[str, Any]:
@@ -321,12 +384,17 @@ class USStockDataSource(BaseDataSource):
             {"last": 0, "symbol": normalized},
         )
 
+    def regular_quote(self, symbol: str) -> Dict[str, Any]:
+        """Keep portfolio marks independent of the extended-hours trading cache."""
+        return self._fetch_yahoo_chart_quote(symbol.strip().upper()) or {}
+
     def _fetch_finnhub_quote(self, symbol: str) -> Dict[str, Any]:
         if not self.finnhub_client:
             return {}
         with self._finnhub_lock:
             now = time.monotonic()
             if now < self._finnhub_blocked_until:
+                report("finnhub", "quote", "cooldown")
                 return {}
             wait_seconds = self._finnhub_next_request_at - now
             if wait_seconds > 0:
@@ -335,18 +403,14 @@ class USStockDataSource(BaseDataSource):
                 time.monotonic() + self._finnhub_min_interval()
             )
             try:
-                quote = self.finnhub_client.quote(symbol)
+                quote = market_read("finnhub", "quote", lambda: self.finnhub_client.quote(symbol))
                 if quote and quote.get("c"):
                     self.__class__._finnhub_failures = 0
                     return quote
             except Exception as exc:
-                detail = str(exc).lower()
-                is_rate_limited = "429" in detail or "rate limit" in detail
-                no_access = (
-                    "403" in detail
-                    or "don't have access" in detail
-                    or "no access" in detail
-                )
+                reason = failure_reason(exc)
+                is_rate_limited = reason == "rate_limited"
+                no_access = reason == "access_denied"
                 self.__class__._finnhub_failures += 1
                 if is_rate_limited:
                     delay = self._finnhub_rate_limit_backoff()
@@ -371,21 +435,9 @@ class USStockDataSource(BaseDataSource):
         return {}
 
     def _fetch_ticker(self, symbol: str) -> Dict[str, Any]:
-        """
-        获取美股实时报价
-        
-        优先使用 Finnhub（更实时），降级使用 yfinance fast_info
-        
-        Returns:
-            dict: {
-                'last': 当前价格,
-                'change': 涨跌额,
-                'changePercent': 涨跌幅,
-                'high': 最高价,
-                'low': 最低价,
-                'open': 开盘价,
-                'previousClose': 昨收价
-            }
+        """Return a US equity quote with last price, change, session range and prior close.
+
+        Prefer Finnhub and fall back to yfinance when needed.
         """
         symbol = (symbol or '').strip().upper()
         
@@ -475,7 +527,7 @@ class USStockDataSource(BaseDataSource):
                         'high': float(hist['High'].max()),
                         'low': float(hist['Low'].min()),
                         'open': open_price,
-                        'previousClose': open_price  # 近似
+                        'previousClose': open_price  # Approximate the prior close with the opening price.
                     }
             except Exception as e:
                 logger.debug(f"yfinance history fallback failed for {symbol}: {e}")
@@ -493,7 +545,7 @@ class USStockDataSource(BaseDataSource):
         before_time: Optional[int] = None,
         after_time: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """获取美股K线数据"""
+        """Fetch US equity bars for the requested interval."""
         klines = []
         timeframe = self._normalize_timeframe(timeframe)
         
@@ -585,9 +637,9 @@ class USStockDataSource(BaseDataSource):
             return default
 
     def _fetch_nasdaq_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
-        try:
+        def fetch():
             nasdaq_symbol = self._nasdaq_symbol(symbol)
-            resp = requests.get(
+            resp = public_get(
                 f"https://api.nasdaq.com/api/quote/{nasdaq_symbol}/info",
                 params={"assetclass": "stocks"},
                 timeout=10,
@@ -618,6 +670,9 @@ class USStockDataSource(BaseDataSource):
                 "open": last_price,
                 "previousClose": round(last_price - change, 4) if change else 0,
             }
+
+        try:
+            return market_read("nasdaq", "quote", fetch)
         except Exception as e:
             logger.debug(f"Nasdaq quote failed for {symbol}: {e}")
             return None
@@ -629,7 +684,7 @@ class USStockDataSource(BaseDataSource):
         limit: int,
     ) -> List[Dict[str, Any]]:
         try:
-            resp = requests.get(
+            resp = public_get(
                 f"https://api.nasdaq.com/api/quote/{self._nasdaq_symbol(symbol)}/chart",
                 params={"assetclass": "stocks"},
                 timeout=10,
@@ -700,7 +755,7 @@ class USStockDataSource(BaseDataSource):
         assetclass: str,
     ) -> List[Dict[str, Any]]:
         try:
-            resp = requests.get(
+            resp = public_get(
                 f"https://api.nasdaq.com/api/quote/{self._nasdaq_symbol(symbol)}/historical",
                 params={
                     "assetclass": assetclass,
@@ -747,8 +802,8 @@ class USStockDataSource(BaseDataSource):
             return []
 
     def _fetch_yahoo_chart_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
-        try:
-            resp = requests.get(
+        def fetch():
+            resp = public_get(
                 f"https://query1.finance.yahoo.com/v8/finance/chart/{self._yahoo_symbol(symbol)}",
                 params={"range": "1d", "interval": "1m", "includePrePost": "false"},
                 timeout=8,
@@ -792,6 +847,9 @@ class USStockDataSource(BaseDataSource):
                 "open": opens[0] if opens else float(meta.get("regularMarketOpen") or last_price),
                 "previousClose": prev_close_f,
             }
+
+        try:
+            return market_read("yahoo", "chart_quote", fetch)
         except Exception as e:
             logger.debug(f"Yahoo chart quote failed for {symbol}: {e}")
             return None
@@ -837,7 +895,7 @@ class USStockDataSource(BaseDataSource):
                 if interval in self.INTRADAY_INTERVALS
                 else end_date + timedelta(days=1)
             )
-            resp = requests.get(
+            resp = public_get(
                 f"https://query1.finance.yahoo.com/v8/finance/chart/{self._yahoo_symbol(symbol)}",
                 params={
                     "period1": int(start_date.timestamp()),
@@ -888,7 +946,7 @@ class USStockDataSource(BaseDataSource):
             return []
     
     def _fetch_yfinance(self, symbol: str, interval: str, start_date: datetime, end_date: datetime):
-        """使用 yfinance 获取数据"""
+        """Fetch historical data from yfinance."""
         try:
             ticker = yf.Ticker(self._yahoo_symbol(symbol))
 
@@ -965,7 +1023,7 @@ class USStockDataSource(BaseDataSource):
         end_date: datetime,
         limit: int
     ) -> List[Dict[str, Any]]:
-        """使用 finnhub 获取日线数据"""
+        """Fetch daily bars from Finnhub."""
         klines = []
         try:
             start_ts = int(start_date.timestamp())
@@ -994,7 +1052,7 @@ class USStockDataSource(BaseDataSource):
         return klines
     
     def _convert_dataframe(self, df, limit: int) -> List[Dict[str, Any]]:
-        """转换 DataFrame 为K线列表"""
+        """Convert a price DataFrame to a list of bars."""
         klines = []
         if limit and limit > 0:
             df = df.tail(limit)

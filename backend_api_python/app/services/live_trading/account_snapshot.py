@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Tuple
 
 from app.services.exchange_execution import resolve_exchange_config
 from app.services.live_trading.factory import create_client
+from app.services.live_trading.position_row_parse import require_position_rows
+from app.services.live_trading.position_valuation import position_valuation
 from app.services.live_trading.records import normalize_strategy_symbol
 from app.services.live_trading.spot_wallet_snapshot import list_spot_wallet_positions
 from app.utils.logger import get_logger
@@ -37,45 +40,40 @@ def _ibkr_snapshot_client_config(exchange_config: Dict[str, Any]) -> Dict[str, A
     return {**exchange_config, "ibkr_client_id": client_id}
 
 
+_REGION_ERROR = "Service unavailable in this region (HTTP 451)."
+_AUTH_ERROR = "Exchange authentication failed. Check the saved credentials."
+_RATE_ERROR = "Rate limit reached. Try again later."
+
+
+def _position_valuation(row):
+    fields = position_valuation(row)
+    return {"valuation": fields} if fields else {}
+
+
 def _user_facing_exchange_error(exc: Exception, *, context: str) -> str:
     """Map raw exchange exception to a short UI message."""
-    msg = str(exc or "")
-    low = msg.lower()
-    if "451" in msg or "restricted location" in low or "service unavailable from a restricted location" in low:
-        return (
-            "Binance 地区限制 (HTTP 451)：当前 backend 服务器/IP 所在地区不在 Binance 服务范围内。"
-            "请将 Docker 部署到 Binance 允许的地区，或为 backend 配置 HTTP 代理后重试；"
-            "也可改用 OKX / Bitget 等交易所。"
-        )
-    if "50119" in msg or "api key doesn't exist" in low:
-        return f"{context}：API Key 无效或已在 OKX 删除，请到个人中心重新绑定凭证"
-    if "50111" in msg or "invalid ok-access-key" in low:
-        return f"{context}：API Key 无效，请检查凭证是否正确"
-    if "50113" in msg or "invalid sign" in low:
-        return f"{context}：签名错误，请检查 Secret Key 与 Passphrase"
-    if "401" in msg or "403" in msg:
-        return f"{context}：交易所鉴权失败，请更新 API Key / Secret / Passphrase"
-    if "418" in msg or "rate limit" in low or "too many requests" in low:
-        return f"{context}：请求过于频繁，请稍后再试"
-    short = msg.replace("\n", " ").strip()
-    if len(short) > 160:
-        short = short[:160] + "…"
-    return f"{context}：{short}" if short else f"{context}：拉取失败"
+    low = str(exc or "").lower()
+    codes = set(re.findall(r"\b[0-9]{3,5}\b", low))
+    if "451" in codes or "restricted location" in low:
+        return f"{context}: {_REGION_ERROR}"
+    if "50119" in codes or "api key doesn't exist" in low:
+        return f"{context}: API key not found. Reconnect the account."
+    if "50111" in codes or "invalid ok-access-key" in low:
+        return f"{context}: Invalid API key. Check the saved credentials."
+    if "50113" in codes or "invalid sign" in low:
+        return f"{context}: Invalid signature. Check the secret key and passphrase."
+    if codes.intersection({"401", "403"}):
+        return f"{context}: {_AUTH_ERROR}"
+    if codes.intersection({"418", "429"}) or "rate limit" in low or "too many requests" in low:
+        return f"{context}: {_RATE_ERROR}"
+    return f"{context}: Unable to retrieve data."
 
 
 def _error_fingerprint(line: str) -> str:
-    """Group equivalent exchange errors (e.g. same 451 on swap + spot)."""
-    low = str(line or "").lower()
-    if "451" in line or "restricted location" in low:
-        return "geo:451"
-    if "50119" in line or "api key doesn't exist" in low:
-        return "auth:50119"
-    if "50111" in line or "invalid ok-access-key" in low:
-        return "auth:50111"
-    if "401" in line or "403" in line or "鉴权失败" in line:
-        return "auth:http"
-    if "418" in line or "rate limit" in low:
-        return "rate:limit"
+    """Group account-wide failures across spot and swap requests."""
+    for reason in (_REGION_ERROR, _AUTH_ERROR, _RATE_ERROR):
+        if line.endswith(reason):
+            return reason
     return line.strip()
 
 
@@ -83,7 +81,7 @@ def _append_snapshot_error(errors: List[str], exc: Exception, *, context: str) -
     line = _user_facing_exchange_error(exc, context=context)
     if line not in errors:
         errors.append(line)
-    logger.warning("%s: %s", context, exc)
+    logger.warning("%s (%s)", line, type(exc).__name__)
 
 
 def _parse_okx_positions(
@@ -96,15 +94,10 @@ def _parse_okx_positions(
 
     okx_client = client if client is not None and hasattr(client, "get_instrument") else None
     out: List[Dict[str, Any]] = []
-    for p in data or []:
-        if not isinstance(p, dict):
-            continue
+    for p in require_position_rows(data, ("pos",), ("instId",)):
         inst_id = str(p.get("instId") or "")
         pos_side = str(p.get("posSide") or "").lower()
-        try:
-            pos = float(p.get("pos") or 0.0)
-        except Exception:
-            pos = 0.0
+        pos = float(p["pos"])
         if not inst_id or abs(pos) <= 0:
             continue
         hb_sym = inst_id.replace("-SWAP", "").replace("-", "/")
@@ -117,20 +110,21 @@ def _parse_okx_positions(
         else:
             side = "long" if pos > 0 else "short"
         try:
-            entry = float(p.get("avgPx") or 0.0)
+            entry = float(p.get("avgPx") or p.get("avgPxEp") or 0.0)
         except Exception:
             entry = 0.0
         if str(market_type or "").strip().lower() == "swap" and okx_client is not None:
             qty_base = okx_swap_position_base_size(p, client=okx_client)
         else:
             qty_base = abs(float(pos))
-        if qty_base <= 0:
-            continue
+        if not math.isfinite(qty_base) or qty_base <= 0:
+            raise ValueError("positionOwnership.snapshotUnavailable")
         out.append(
             {
                 "symbol": normalize_strategy_symbol(hb_sym) or hb_sym,
                 "side": side,
                 "size": qty_base,
+                **_position_valuation(p),
                 "entry_price": entry,
                 "market_type": market_type,
                 "inst_id": inst_id,
@@ -149,9 +143,9 @@ def _parse_okx_spot_balances(balance_resp: Dict[str, Any]) -> List[Dict[str, Any
 def _symbol_from_position_item(item: Dict[str, Any]) -> str:
     sym_raw = str(
         item.get("instId")
+        or item.get("contract_code")
         or item.get("symbol")
         or item.get("contract")
-        or item.get("contract_code")
         or ""
     ).strip()
     if not sym_raw:
@@ -186,17 +180,22 @@ def _parse_swap_position_items(items: List[Dict[str, Any]], *, market_type: str 
                 or item.get("entry_price")
                 or item.get("entryPrice")
                 or item.get("openPriceAvg")
+                or item.get("averageOpenPrice")
                 or item.get("avgEntryPrice")
+                or item.get("cost_open")
+                or item.get("open_price")
+                or item.get("avg_price")
                 or 0.0
             )
         except (TypeError, ValueError):
             entry = 0.0
-        inst_id = str(item.get("instId") or item.get("symbol") or item.get("contract") or sym)
+        inst_id = str(item.get("instId") or item.get("contract_code") or item.get("symbol") or item.get("contract") or sym)
         out.append(
             {
                 "symbol": sym,
                 "side": side,
                 "size": qty,
+                **_position_valuation(item),
                 "entry_price": entry,
                 "market_type": market_type,
                 "inst_id": inst_id,
@@ -219,7 +218,7 @@ def _fetch_swap_positions_snapshot(client: Any, exchange_id: str, errors: List[s
     if client is None:
         return []
     ex = str(exchange_id or "").strip().lower()
-    label = f"{ex.upper() or 'EXCHANGE'} 合约持仓"
+    label = f"{ex.upper() or 'EXCHANGE'} swap positions"
     try:
         from app.services.live_trading.binance import BinanceFuturesClient
         from app.services.live_trading.bitget import BitgetMixClient
@@ -229,34 +228,29 @@ def _fetch_swap_positions_snapshot(client: Any, exchange_id: str, errors: List[s
         from app.services.live_trading.okx import OkxClient
 
         if isinstance(client, OkxClient):
-            resp = client.get_positions(inst_type="SWAP") or {}
-            data = (resp.get("data") or []) if isinstance(resp, dict) else []
-            return _parse_okx_positions(data, market_type="swap", client=client)
+            resp = client.get_positions(inst_type="SWAP")
+            return _parse_okx_positions(resp.get("data"), market_type="swap", client=client)
         if isinstance(client, BinanceFuturesClient):
-            rows = client.get_positions() or []
+            rows = client.get_positions()
             if isinstance(rows, dict) and "raw" in rows:
                 rows = rows["raw"]
-            return _parse_binance_futures_positions(rows if isinstance(rows, list) else [])
+            return _parse_binance_futures_positions(rows)
         if isinstance(client, BybitClient):
-            resp = client.get_positions() or {}
-            items = ((resp.get("result") or {}).get("list") or []) if isinstance(resp, dict) else []
-            return _parse_swap_position_items(items if isinstance(items, list) else [], market_type="swap")
+            result = client.get_positions().get("result") or {}
+            if result.get("nextPageCursor"):
+                raise ValueError("positionOwnership.snapshotUnavailable")
+            items = require_position_rows(result.get("list"), ("size",))
+            return _parse_swap_position_items(items, market_type="swap")
         if isinstance(client, BitgetMixClient):
-            resp = client.get_positions(product_type="USDT-FUTURES") or {}
-            items = (resp.get("data") or []) if isinstance(resp, dict) else []
-            return _parse_swap_position_items(items if isinstance(items, list) else [], market_type="swap")
+            resp = client.get_positions(product_type="USDT-FUTURES")
+            items = require_position_rows(resp.get("data"), ("total",))
+            return _parse_swap_position_items(items, market_type="swap")
         if isinstance(client, GateUsdtFuturesClient):
-            resp = client.get_positions()
-            items = resp if isinstance(resp, list) else []
+            items = require_position_rows(client.get_positions(), ("size",), ("contract",))
             parsed: List[Dict[str, Any]] = []
             for item in items:
-                if not isinstance(item, dict):
-                    continue
                 contract = str(item.get("contract") or "").strip()
-                try:
-                    sz_ct = float(item.get("size") or 0.0)
-                except (TypeError, ValueError):
-                    sz_ct = 0.0
+                sz_ct = float(item["size"])
                 if abs(sz_ct) <= 0:
                     continue
                 row = dict(item)
@@ -269,14 +263,13 @@ def _fetch_swap_positions_snapshot(client: Any, exchange_id: str, errors: List[s
                     parsed.append(leg)
             return parsed
         if isinstance(client, HtxClient):
-            resp = client.get_positions() or {}
-            data = (resp.get("data") or []) if isinstance(resp, dict) else []
+            resp = client.get_positions()
+            data = require_position_rows(resp.get("data"), ("volume", "qty", "position_qty"), ("contract_code", "symbol"))
             from app.services.live_trading.fill_accounting import contract_multiplier
             parsed = []
-            for row in data if isinstance(data, list) else []:
-                symbol = str(row.get('contract_code') or '').replace('-', '/')
-                multiplier = contract_multiplier(client, 'htx', symbol)
+            for row in data:
                 for leg in _parse_swap_position_items([row], market_type='swap'):
+                    multiplier = contract_multiplier(client, 'htx', leg['symbol'])
                     leg['size'] = float(leg.get('size') or 0) * multiplier
                     parsed.append(leg)
             return parsed
@@ -294,6 +287,102 @@ def _fetch_swap_positions_snapshot(client: Any, exchange_id: str, errors: List[s
     return []
 
 
+def _holdings_balance(client, venue, positions):
+    from app.services.live_trading.spot_wallet_snapshot import _from_bitget_assets, _from_okx_balance
+
+    if venue in ("okx", "okex"):
+        raw = client.get_balance()
+        account = raw["data"][0]
+        positions["equityUSD"] = account.get("totalEq")
+        return _from_okx_balance(raw)
+    if venue == "bitget":
+        raw = client.get_assets()
+        positions["equityUSD"] = raw.get("accountEquity")
+        return _from_bitget_assets(raw)
+    return list_spot_wallet_positions(client)
+
+
+def _classic_margin(client, venue):
+    if venue in ("gate", "gateio"):
+        wallet = client.get_accounts()
+        if str(wallet.get("margin_mode")) == "0" and wallet.get("currency") == "USDT":
+            return float(wallet["total"]) + float(wallet["unrealised_pnl"])
+    if venue == "bitget" and getattr(client, "bitget_account_mode", "") == "classic":
+        wallet = client.get_accounts(product_type="USDT-FUTURES")
+        balances = [r.get("accountEquity") for r in wallet["data"] if r.get("marginCoin") == "USDT"]
+        if len(balances) == 1:
+            return balances[0]
+    return None
+
+
+def _margin_amount(value):
+    amount = float(value)
+    if isinstance(value, bool) or not math.isfinite(amount):
+        raise ValueError("invalid_margin_balance")
+    return amount
+
+
+def _binance_margin(account, positions):
+    """USD-M account v2 totals include unrealized P&L, but not the spot wallet."""
+    mode = account["multiAssetsMargin"]
+    if mode is True:
+        return {"marginUSD": _margin_amount(account["totalMarginBalance"])}
+    if mode is not False:
+        raise ValueError("unknown_margin_mode")
+
+    # In single-asset mode the top-level total covers only USDT.
+    balances = {}
+    for row in account.get("assets", []):
+        coin = row["asset"]
+        amount = _margin_amount(row["marginBalance"])
+        if coin in balances or (amount and coin not in ("USDT", "USDC")):
+            raise ValueError("unverified_margin_asset")
+        balances[coin] = amount
+    if "USDC" not in balances and any(p["symbol"].endswith("/USDC") for p in positions):
+        raise ValueError("missing_usdc_margin")
+    total = _margin_amount(account.get("totalMarginBalance", balances.get("USDT")))
+    if "USDT" in balances and not math.isclose(total, balances["USDT"], rel_tol=0, abs_tol=1e-8):
+        raise ValueError("inconsistent_usdt_margin")
+    result = {"marginUSDT": total}
+    if balances.get("USDC"):
+        result["marginUSDC"] = balances["USDC"]
+    return result
+
+
+def _read_swap_holdings(client, venue, scope, positions, errors):
+    positions["swap_positions"] = _fetch_swap_positions_snapshot(client, venue, errors)
+    if venue in ("binance", "binanceusdm", "binancefutures") and not errors:
+        positions.update(_binance_margin(client.get_account(), positions["swap_positions"]))
+    elif venue in ("gate", "gateio", "bitget"):
+        positions["marginUSDT"] = _classic_margin(client, venue)
+    elif scope == "swap" and venue in ("okx", "okex"):
+        positions["equityUSD"] = client.get_balance()["data"][0].get("totalEq")
+
+
+def fetch_crypto_holdings(config, exchange_id, scope, user_id):
+    """Read only the configured holdings. Portfolio refreshes do not require open orders."""
+    errors = []
+    positions = {"spot_positions": [], "swap_positions": []}
+    for market in ("swap", "spot"):
+        if scope in ("spot", "swap") and market != scope:
+            continue
+        try:
+            client = create_client(config, market_type=market, user_id=user_id)
+            if client is None:
+                raise ValueError("missing_exchange_client")
+            if market == "swap":
+                _read_swap_holdings(client, exchange_id, scope, positions, errors)
+            else:
+                positions["spot_positions"] = _holdings_balance(client, exchange_id, positions)
+        except Exception as exc:
+            _append_snapshot_error(errors, exc, context=market)
+    if errors:
+        positions["partial"] = True
+        if not (positions["spot_positions"] or positions["swap_positions"]):
+            positions["error"] = "HTTP 451" if any("451" in e for e in errors) else "syncFailed"
+    return positions
+
+
 def _fetch_multi_crypto_snapshot(
     exchange_config: Dict[str, Any],
     exchange_id: str,
@@ -309,16 +398,16 @@ def _fetch_multi_crypto_snapshot(
         swap_client = create_client(exchange_config, market_type="swap")
         swap_pos = _fetch_swap_positions_snapshot(swap_client, ex, errors)
     except Exception as e:
-        _append_snapshot_error(errors, e, context=f"{ex.upper()} 合约连接")
+        _append_snapshot_error(errors, e, context=f"{ex.upper()} swap connection")
 
     spot_client = None
     try:
         spot_client = create_client(exchange_config, market_type="spot")
     except Exception:
         spot_client = swap_client
-    spot_pos = _fetch_spot_wallet(spot_client, errors, label=f"{ex.upper()} 现货持仓")
+    spot_pos = _fetch_spot_wallet(spot_client, errors, label=f"{ex.upper()} spot positions")
     if not spot_pos and swap_client is not None and spot_client is not swap_client:
-        spot_pos = _fetch_spot_wallet(swap_client, errors, label=f"{ex.upper()} 现货持仓")
+        spot_pos = _fetch_spot_wallet(swap_client, errors, label=f"{ex.upper()} spot positions")
 
     if ex in ("gate", "gateio"):
         orders.extend(_fetch_gate_open_orders(swap_client, spot_client, errors))
@@ -458,27 +547,21 @@ def _fetch_gate_open_orders(
         try:
             orders.extend(fetch_exchange_open_orders(swap_client, exchange_id="gate", market_type="swap"))
         except Exception as e:
-            _append_snapshot_error(errors, e, context="GATE 合约挂单")
+            _append_snapshot_error(errors, e, context="GATE swap open orders")
     if isinstance(spot_client, GateSpotClient):
         try:
             orders.extend(fetch_exchange_open_orders(spot_client, exchange_id="gate", market_type="spot"))
         except Exception as e:
-            _append_snapshot_error(errors, e, context="GATE 现货挂单")
+            _append_snapshot_error(errors, e, context="GATE spot open orders")
     return orders
 
 
 def _parse_binance_futures_positions(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
-    for p in rows or []:
-        if not isinstance(p, dict):
-            continue
+    for p in require_position_rows(rows, ("positionAmt",)):
         sym = str(p.get("symbol") or "").strip().upper()
-        try:
-            amt = float(p.get("positionAmt") or 0.0)
-            ep = float(p.get("entryPrice") or 0.0)
-        except Exception:
-            amt = 0.0
-            ep = 0.0
+        amt = float(p["positionAmt"])
+        ep = float(p.get("entryPrice") or 0.0)
         if not sym or abs(amt) <= 0:
             continue
         hb_sym = sym
@@ -490,6 +573,7 @@ def _parse_binance_futures_positions(rows: List[Dict[str, Any]]) -> List[Dict[st
                 "symbol": normalize_strategy_symbol(hb_sym) or hb_sym,
                 "side": side,
                 "size": abs(float(amt)),
+                **_position_valuation(p),
                 "entry_price": ep,
                 "market_type": "swap",
                 "inst_id": sym,
@@ -578,19 +662,14 @@ def _fetch_okx_snapshot(
     swap_pos: List[Dict[str, Any]] = []
     spot_pos: List[Dict[str, Any]] = []
     orders: List[Dict[str, Any]] = []
+    swap_pos = _fetch_swap_positions_snapshot(client, exchange_id, errors)
     try:
-        resp = client.get_positions(inst_type="SWAP")
-        data = (resp.get("data") or []) if isinstance(resp, dict) else []
-        swap_pos = _parse_okx_positions(data, market_type="swap", client=client)
+        spot_pos = _fetch_spot_wallet(client, errors, label="OKX spot positions")
     except Exception as e:
-        _append_snapshot_error(errors, e, context="OKX 合约持仓")
-    try:
-        spot_pos = _fetch_spot_wallet(client, errors, label="OKX 现货持仓")
-    except Exception as e:
-        _append_snapshot_error(errors, e, context="OKX 现货持仓")
+        _append_snapshot_error(errors, e, context="OKX spot positions")
     for inst_type, mt, label in (
-        ("SWAP", "swap", "OKX 合约挂单"),
-        ("SPOT", "spot", "OKX 现货挂单"),
+        ("SWAP", "swap", "OKX swap open orders"),
+        ("SPOT", "spot", "OKX spot open orders"),
     ):
         try:
             orders.extend(fetch_exchange_open_orders(client, exchange_id="okx", market_type=mt))
@@ -622,28 +701,22 @@ def _fetch_binance_snapshot(
     spot_pos: List[Dict[str, Any]] = []
     orders: List[Dict[str, Any]] = []
     if isinstance(client, BinanceFuturesClient):
-        try:
-            rows = client.get_positions() or []
-            if isinstance(rows, dict) and "raw" in rows:
-                rows = rows["raw"]
-            swap_pos = _parse_binance_futures_positions(rows if isinstance(rows, list) else [])
-        except Exception as e:
-            _append_snapshot_error(errors, e, context="Binance 合约持仓")
+        swap_pos = _fetch_swap_positions_snapshot(client, "binance", errors)
         try:
             rows = client._signed_request("GET", "/fapi/v1/openOrders", params={})
             orders = _parse_binance_orders(_as_list_payload(rows), market_type="swap")
         except Exception as e:
-            _append_snapshot_error(errors, e, context="Binance 合约挂单")
+            _append_snapshot_error(errors, e, context="Binance swap open orders")
     elif isinstance(client, BinanceSpotClient):
         try:
-            spot_pos = _fetch_spot_wallet(client, errors, label="Binance 现货持仓")
+            spot_pos = _fetch_spot_wallet(client, errors, label="Binance spot positions")
         except Exception as e:
-            _append_snapshot_error(errors, e, context="Binance 现货持仓")
+            _append_snapshot_error(errors, e, context="Binance spot positions")
         try:
             rows = client._signed_request("GET", "/api/v3/openOrders", params={})
             orders = _parse_binance_orders(_as_list_payload(rows), market_type="spot")
         except Exception as e:
-            _append_snapshot_error(errors, e, context="Binance 现货挂单")
+            _append_snapshot_error(errors, e, context="Binance spot open orders")
     return swap_pos, spot_pos, orders
 
 
@@ -667,7 +740,8 @@ def _fetch_alpaca_snapshot(exchange_config: Dict[str, Any], errors: List[str]) -
                 "market": "Crypto" if asset_class == "crypto" else "USStock", "asset_class": asset_class}
 
     try:
-        for item in client.get_positions(raise_on_error=True):
+        items = client.get_positions(raise_on_error=True)
+        for item in require_position_rows(items, ("qty", "quantity")):
             quantity = float(item.get("qty") or item.get("quantity") or 0)
             if not math.isfinite(quantity):
                 raise ValueError("invalid_position_quantity")
@@ -680,7 +754,7 @@ def _fetch_alpaca_snapshot(exchange_config: Dict[str, Any], errors: List[str]) -
                 "entry_price": float(item.get("avg_entry_price") or item.get("avgCost") or 0),
                 "mark_price": float(item.get("current_price") or item.get("currentPrice") or 0),
                 "market_value": float(item.get("market_value") or item.get("marketValue") or 0),
-                "unrealized_pnl": float(item.get("unrealized_pnl") or item.get("unrealizedPnL") or 0),
+                "unrealized_pnl": position_valuation(item).get("upl"),
             })
     except Exception:
         logger.warning("Alpaca snapshot positions failed", exc_info=True)
@@ -746,16 +820,16 @@ def _position_market_data(rows: List[Dict[str, Any]]) -> Dict[Tuple[str, str], D
     return out
 
 
-def _fetch_equity_broker_snapshot(exchange_config, errors):
+def _fetch_equity_broker_snapshot(exchange_config, errors, *, user_id=None):
     is_ibkr = str((exchange_config or {}).get("exchange_id") or "").strip().lower() == "ibkr"
     if not is_ibkr:
-        return _fetch_equity_broker_snapshot_unlocked(exchange_config, errors)
+        return _fetch_equity_broker_snapshot_unlocked(exchange_config, errors, user_id=user_id)
     # Two H5 refreshes must not race for the same snapshot clientId.
     with _IBKR_SNAPSHOT_LOCK:
-        return _fetch_equity_broker_snapshot_unlocked(exchange_config, errors)
+        return _fetch_equity_broker_snapshot_unlocked(exchange_config, errors, user_id=user_id)
 
 
-def _fetch_equity_broker_snapshot_unlocked(exchange_config, errors):
+def _fetch_equity_broker_snapshot_unlocked(exchange_config, errors, *, user_id=None):
     from app.services.live_trading.broker_snapshot import broker_position_maps
     positions, orders = [], []
     account = None
@@ -764,7 +838,9 @@ def _fetch_equity_broker_snapshot_unlocked(exchange_config, errors):
     try:
         try:
             client = create_client(
-                _ibkr_snapshot_client_config(exchange_config), market_type="spot",
+                _ibkr_snapshot_client_config(exchange_config),
+                market_type="spot",
+                user_id=user_id,
             )
             if getattr(client, "is_futures", False):
                 raise ValueError("Futures require the dedicated account endpoint")
@@ -773,19 +849,25 @@ def _fetch_equity_broker_snapshot_unlocked(exchange_config, errors):
             return [], positions, orders, account
         try:
             raw_rows = client.get_positions(raise_on_error=True)
-            sizes, prices, instruments = broker_position_maps(raw_rows)
+            quotes = {}
+            sizes, prices, instruments = broker_position_maps(raw_rows, valuations=quotes)
             market = _position_market_data(raw_rows)
             for symbol, sides in sizes.items():
                 for side, size in sides.items():
                     if size > 0:
                         live = market.get((symbol, side)) or {}
+                        quote = quotes.get((symbol, side)) or {}
                         live_size = _finite(live.get("size"))
                         positions.append({
                             "symbol": symbol, "side": side, "size": size,
                             "entry_price": prices[symbol][side], "inst_id": instruments[symbol][side],
+                            "mark_price": float(quote.get("mark") or 0.0),
                             "current_price": (_finite(live.get("price_weighted")) / live_size) if live_size > 0 else 0.0,
                             "market_value": _finite(live.get("market_value")),
-                            "unrealized_pnl": _finite(live.get("unrealized_pnl")),
+                            "unrealized_pnl": (
+                                quote["upl"] if quote.get("upl") is not None
+                                else _finite(live.get("unrealized_pnl"))
+                            ),
                             "currency": str(live.get("currency") or "USD"),
                             "market": str(live.get("market") or "USStock"),
                             "market_type": "spot",
@@ -859,7 +941,7 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
             "open_orders": [],
             "fetched_at": int(time.time()),
             "error": "missing_credential_id",
-            "warnings": ["缺少 credential_id"],
+            "warnings": ["Missing credential_id."],
         }
     exchange_config = resolve_exchange_config({"credential_id": cred}, user_id=int(user_id))
     exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
@@ -870,7 +952,7 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
             "open_orders": [],
             "fetched_at": int(time.time()),
             "error": "missing_exchange_id",
-            "warnings": ["凭证未配置 exchange_id"],
+            "warnings": ["The credential has no exchange_id."],
         }
 
     swap_all: List[Dict[str, Any]] = []
@@ -884,7 +966,9 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
         spot_all.extend(st)
         orders_all.extend(od)
     elif exchange_id in {"tiger", "webull", "forthright", "ibkr"}:
-        sp, st, od, account = _fetch_equity_broker_snapshot(exchange_config, errors)
+        sp, st, od, account = _fetch_equity_broker_snapshot(
+            exchange_config, errors, user_id=int(user_id)
+        )
         swap_all.extend(sp)
         spot_all.extend(st)
         orders_all.extend(od)
@@ -896,13 +980,13 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
             spot_all.extend(st)
             orders_all.extend(od)
         except Exception as e:
-            _append_snapshot_error(errors, e, context="OKX 账户连接")
+            _append_snapshot_error(errors, e, context="OKX account connection")
     elif exchange_id in ("binance", "binanceusdm", "binancefutures"):
         for market_type in ("swap", "spot"):
             try:
                 client = create_client(exchange_config, market_type=market_type)
             except Exception as e:
-                _append_snapshot_error(errors, e, context=f"Binance {market_type} 连接")
+                _append_snapshot_error(errors, e, context=f"Binance {market_type} connection")
                 continue
             sp, st, od = _fetch_binance_snapshot(client, market_type, errors)
             swap_all.extend(sp)
@@ -935,22 +1019,20 @@ def fetch_account_snapshot(*, user_id: int, credential_id: int) -> Dict[str, Any
                 spot_all.extend(st)
                 orders_all.extend(od)
         except Exception as e:
-            _append_snapshot_error(errors, e, context=f"{exchange_id} 账户连接")
+            _append_snapshot_error(errors, e, context=f"{exchange_id} account connection")
 
-    # De-dupe orders by exchange_order_id
+    # Order IDs can be instrument-scoped. Price and side alone do not identify an order.
     seen: set = set()
     deduped_orders: List[Dict[str, Any]] = []
     for o in orders_all:
-        oid = str(o.get("exchange_order_id") or "")
+        oid = str(o.get("exchange_order_id") or "").strip()
         market_type = str(o.get("market_type") or "").strip().lower()
-        key = (
-            f"{market_type}:{oid}"
-            if oid
-            else f"{market_type}:{o.get('symbol')}-{o.get('side')}-{o.get('price')}"
-        )
-        if key in seen:
-            continue
-        seen.add(key)
+        instrument = str(o.get("inst_id") or o.get("symbol") or "").strip()
+        if oid and instrument:
+            key = (market_type, instrument, oid)
+            if key in seen:
+                continue
+            seen.add(key)
         deduped_orders.append(o)
 
     has_data = bool(swap_all or spot_all or deduped_orders)

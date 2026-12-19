@@ -23,6 +23,9 @@ def catalog(monkeypatch):
             settle_currency TEXT, product_type TEXT, api_family TEXT,
             product_meta TEXT, is_active INTEGER
         );
+        CREATE TABLE qd_market_symbol_aliases (
+            market TEXT, symbol TEXT, alias TEXT, is_active INTEGER
+        );
     ''')
     rows = [(1, 'HK07709'), (2, '07709'), (3, '07710'), (4, 'HK07711')]
     for identity, symbol in rows:
@@ -62,3 +65,24 @@ def test_us_tickers_are_not_rewritten_as_hk_aliases(catalog):
     catalog.execute("UPDATE qd_market_assets SET market = 'USStock' WHERE id = 1")
     rows = assets.search_market_assets(market='USStock', keyword='HK07709')
     assert rows[0]['symbol'] == 'HK07709'
+
+
+def test_lookup_accepts_unique_alias_without_rewriting_saved_id(catalog):
+    row=assets.get_market_asset(market='HKStock',symbol='7710.HK')
+    assert row['asset_id']==3 and row['symbol']=='07710'
+    assert assets.get_market_asset(market='HKStock',symbol='HK07709')['asset_id']==1
+
+
+def test_lookup_refuses_ambiguous_legacy_alias(catalog):
+    with pytest.raises(assets.AssetResolutionError,match='assetAmbiguous'):
+        assets.get_market_asset(market='HKStock',symbol='7709.HK')
+
+
+def test_alias_lookup_preserves_product_filter(catalog):
+    assert assets.get_market_asset(market='HKStock',symbol='7710.HK',product_type='different') is None
+    assert assets.get_market_asset(market='HKStock',symbol='7710.HK',underlying_market='USStock') is None
+
+
+def test_us_share_class_alias_lookup(catalog):
+    catalog.execute("UPDATE qd_market_assets SET market='USStock',symbol='BRK.B' WHERE id=3")
+    assert assets.get_market_asset(market='USStock',symbol='BRK-B')['asset_id']==3

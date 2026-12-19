@@ -5,6 +5,7 @@ from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
+from app.services.market.record_names import enrich_record_names
 from app.utils.auth import login_required
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
@@ -63,7 +64,7 @@ def get_positions():
                     """
                     SELECT id, strategy_id, symbol, side, size, entry_price, current_price, highest_price,
                            unrealized_pnl, pnl_percent, equity, position_state, tradable_size,
-                           residual_reason, residual_classified_at, updated_at
+                           residual_reason, residual_classified_at, updated_at, market_type
                     FROM qd_strategy_positions
                     WHERE strategy_id = ?
                     ORDER BY id DESC
@@ -143,6 +144,7 @@ def get_positions():
             try:
                 from app.services.exchange_execution import resolve_exchange_config
                 from app.services.live_trading.account_positions import (
+                    account_position_market_type,
                     filter_position_rows_by_symbols,
                     list_account_positions,
                     list_strategy_allocations_for_account,
@@ -151,13 +153,14 @@ def get_positions():
                 from app.services.live_trading.leg_context import credential_id_from_exchange_config
 
                 resolved_ex = resolve_exchange_config(exchange_config, user_id=int(user_id or 1))
-                if str(resolved_ex.get("exchange_id") or "").lower() == "alpaca":
-                    market_type = "spot"
+                market_type = account_position_market_type(market_type, str(resolved_ex.get("exchange_id") or ""))
                 cred_id = int(
                     credential_id_from_exchange_config(resolved_ex)
                     or credential_id_from_exchange_config(exchange_config)
                     or 0
                 )
+                if cred_id <= 0:
+                    raise ValueError("positionOwnership.snapshotUnavailable")
                 account_rows = list_account_positions(
                     user_id=int(user_id),
                     credential_id=cred_id if cred_id > 0 else None,
@@ -243,6 +246,7 @@ def get_positions():
             ),
         }
 
+        enrich_record_names(out, st)
         return jsonify({
             'code': 1,
             'msg': 'success',

@@ -3,14 +3,16 @@ Interactive Brokers API Routes
 
 Standalone API endpoints for US stock trading.
 
-Multi-tenancy: connections are isolated per authenticated user via
-:class:`BrokerSessionRegistry` so users cannot accidentally place orders
-through someone else's IBKR/TWS account.
+Server-side TWS/Gateway sessions are administrator-only. Per-user connection
+caches do not establish ownership of the accounts exposed by a shared gateway.
 """
 
-from flask import jsonify, request
+from flask import g, jsonify, request
+from app.utils.manual_order_idempotency import manual_order_idempotency
+from app.services.trade_service import trade_service
+from app.services.account_service import account_service
 from app.openapi.blueprint import HumanBlueprint as Blueprint
-from app.utils.auth import login_required, trading_required
+from app.utils.auth import admin_required, login_required, trading_required
 
 from app.utils.logger import get_logger
 from app.utils.broker_order_validation import BrokerOrderValidationError, order_number
@@ -63,6 +65,7 @@ def _require_connected_client():
 
 @ibkr_blp.route('/status', methods=['GET'])
 @login_required
+@admin_required
 def get_status():
     """Get IBKR connection status."""
     try:
@@ -84,6 +87,7 @@ def get_status():
 @ibkr_blp.route('/connect', methods=['POST'])
 @login_required
 @trading_required
+@admin_required
 def connect():
     """
     Connect to TWS / IB Gateway.
@@ -110,9 +114,11 @@ def connect():
             client_id=int(data.get('clientId', 1)),
             account=data.get('account', ''),
             readonly=data.get('readonly', False),
+            owner_user_id=g.user_id,
         )
 
-        client = IBKRClient(config)
+        from app.services.ibkr_trading.session import prepared_session
+        client = prepared_session(config, IBKRClient)
         success = client.connect()
 
         if success:
@@ -144,6 +150,7 @@ def connect():
 @ibkr_blp.route('/disconnect', methods=['POST'])
 @login_required
 @trading_required
+@admin_required
 def disconnect():
     """Disconnect from IBKR."""
     try:
@@ -164,12 +171,17 @@ def disconnect():
 
 @ibkr_blp.route('/account', methods=['GET'])
 @login_required
+@admin_required
+@account_service.read()
 def get_account():
     """Get IBKR account information."""
     try:
         client, err = _require_connected_client()
         if err is not None:
             return err
+
+        from app.services.live_trading.order_warmup import schedule_connected_broker_warmup
+        schedule_connected_broker_warmup(client, str(request.args.get("symbol") or "").strip())
 
         return jsonify({
             "success": True,
@@ -185,6 +197,8 @@ def get_account():
 
 @ibkr_blp.route('/positions', methods=['GET'])
 @login_required
+@admin_required
+@account_service.read()
 def get_positions():
     """Get IBKR positions."""
     try:
@@ -192,7 +206,8 @@ def get_positions():
         if err is not None:
             return err
 
-        positions = client.get_positions()
+        from app.services.market.record_names import enrich_broker_position_names
+        positions = enrich_broker_position_names(client.get_positions(), "ibkr")
         return jsonify({
             "success": True,
             "data": positions
@@ -207,6 +222,8 @@ def get_positions():
 
 @ibkr_blp.route('/orders', methods=['GET'])
 @login_required
+@admin_required
+@account_service.read()
 def get_orders():
     """Get open IBKR orders."""
     try:
@@ -229,6 +246,8 @@ def get_orders():
 
 @ibkr_blp.route('/fills', methods=['GET'])
 @login_required
+@admin_required
+@account_service.read()
 def get_fills():
     """Read actual executions; open orders are never transaction history."""
     try:
@@ -262,6 +281,9 @@ def get_fills():
 @ibkr_blp.route('/order', methods=['POST'])
 @login_required
 @trading_required
+@admin_required
+@manual_order_idempotency
+@trade_service.command()
 def place_order():
     """
     Place an IBKR order.
@@ -355,6 +377,8 @@ def place_order():
 @ibkr_blp.route('/order/<int:order_id>', methods=['DELETE'])
 @login_required
 @trading_required
+@admin_required
+@trade_service.command()
 def cancel_order(order_id: int):
     """Cancel an IBKR order by ID."""
     try:
@@ -387,6 +411,7 @@ def cancel_order(order_id: int):
 
 @ibkr_blp.route('/quote', methods=['GET'])
 @login_required
+@admin_required
 def get_quote():
     """Get real-time IBKR quote (query: symbol, marketType)."""
     try:

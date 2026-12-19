@@ -122,8 +122,9 @@ class TradingWorker:
 
     def _lease_lost(self, kind, strategy_id):
         logger.error("Trading %s lease lost: strategy=%s owner=%s", kind, strategy_id, self.worker_id)
-        self._lease_losses.append((kind, strategy_id))
-        if kind in {"global", "command"}:
+        if kind == "strategy":
+            self._lease_losses.append(strategy_id)
+        elif kind in {"global", "command"}:
             self._stop.set()
 
     def restore_desired_strategies(self) -> None:
@@ -472,10 +473,23 @@ class TradingWorker:
         return token is not None
 
     def _renew_runtime_leases(self) -> None:
+        # The heartbeat runs independently of runtime tasks. A natural exit or
+        # a timed-out stop must not keep a dead runtime's lease alive forever.
+        local_ids = set(self._local_strategy_ids())
+        for strategy_id in set(self._lease_heartbeat.strategy_ids()) - local_ids:
+            try:
+                self.repository.release_strategy_lease(
+                    strategy_id=strategy_id, owner_id=self.worker_id,
+                )
+            except Exception:
+                logger.warning("Exited runtime lease cleanup will retry: strategy=%s", strategy_id, exc_info=True)
+                continue
+            self._lease_heartbeat.forget_strategy(strategy_id)
+            self.executor.clear_runtime_fencing_token(strategy_id)
+            logger.info("Released exited runtime lease: strategy=%s owner=%s", strategy_id, self.worker_id)
         while self._lease_losses:
-            kind, sid = self._lease_losses.pop(0)
-            for strategy_id in ([sid] if kind == "strategy" else self._local_strategy_ids()):
-                append_strategy_log(strategy_id, "error", "strategyRuntime.leaseLost")
+            strategy_id = self._lease_losses.pop(0)
+            append_strategy_log(strategy_id, "error", "strategyRuntime.leaseLost")
 
     def _start_local_grid_poller(self) -> None:
         try:

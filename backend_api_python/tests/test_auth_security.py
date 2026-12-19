@@ -161,6 +161,20 @@ def test_token_version_change_during_verification_is_rejected(monkeypatch):
     assert auth.verify_token(_encode(_claims(token_version=1))) is None
 
 
+def test_existing_admin_token_is_rejected_while_default_password_remains(monkeypatch):
+    service = UserService()
+    row = {
+        "username": "quantdinger", "role": "admin", "status": "active", "token_version": 1,
+        "password_hash": service.hash_password("123456"),
+    }
+    monkeypatch.setattr(auth, "_verify_token_version", lambda *_: True)
+    monkeypatch.setattr(auth, "_verify_client_token_version", lambda *_: True)
+    monkeypatch.setattr(auth, "_get_user_auth_state", lambda _: row)
+    assert auth.verify_token(_encode(_claims())) is None
+    row["password_hash"] = service.hash_password("ChosenPassword123!")
+    assert auth.verify_token(_encode(_claims())) is not None
+
+
 def test_pc_and_mobile_sessions_coexist_while_same_type_replaces_previous(monkeypatch):
     client_versions = {"pc": 1, "mobile": 1}
     monkeypatch.setattr(auth, "_verify_token_version", lambda *_: True)
@@ -249,6 +263,7 @@ def test_password_reset_invalidates_existing_token(monkeypatch):
             normalized = " ".join(sql.lower().split())
             if normalized.startswith("update qd_users"):
                 state["password_hash"] = params[0]
+                self.rowcount = 1
                 if "token_version = coalesce(token_version, 1) + 1" in normalized:
                     state["token_version"] = (state["token_version"] or 1) + 1
                 return

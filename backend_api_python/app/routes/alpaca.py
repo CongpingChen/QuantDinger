@@ -12,6 +12,9 @@ cannot accidentally place orders through someone else's Alpaca account.
 import json
 
 from flask import g, jsonify, request
+from app.utils.manual_order_idempotency import manual_order_idempotency
+from app.services.trade_service import trade_service
+from app.services.account_service import account_service
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 from app.utils.auth import login_required, trading_required
 from app.utils.logger import get_logger
@@ -20,6 +23,7 @@ from app.utils.broker_session import BrokerSessionRegistry
 from app.utils.credential_crypto import decrypt_credential_blob, encrypt_credential_blob
 from app.utils.db import get_db_connection
 from app.services.alpaca_trading import AlpacaClient, AlpacaConfig
+from app.services.market.record_names import enrich_broker_position_names
 from app.utils.trading_venue_visibility import is_trading_venue_enabled
 
 logger = get_logger(__name__)
@@ -231,7 +235,8 @@ def _client_from_saved_credential(cfg=None):
         return None
     if not config.api_key or not config.secret_key:
         return None
-    client = AlpacaClient(config)
+    from app.services.alpaca_trading.prepared import prepared_client
+    client = prepared_client(config, scope=user_id, client_class=AlpacaClient)
     if not client.connect():
         return None
     _sessions.set(client, cfg["credential_id"])
@@ -349,9 +354,9 @@ def _require_connected_client():
         cfg = _load_saved_alpaca_config(int(g.user_id))
     except ValueError as exc:
         return None, (jsonify({"success": False, "error": str(exc)}), 400)
-    client = _sessions.get(cfg["credential_id"]) if cfg else None
-    if client is None or not client.connected:
-        client = _client_from_saved_credential(cfg)
+    # Re-resolve the current credential fingerprint on every request so rotated
+    # keys and paper/live changes cannot reuse a stale authenticated client.
+    client = _client_from_saved_credential(cfg)
     if client is None or not client.connected:
         return None, (jsonify({"success": False, "error": "Not connected to Alpaca"}), 400)
     return client, None
@@ -359,6 +364,7 @@ def _require_connected_client():
 
 @alpaca_blp.route('/account', methods=['GET'])
 @login_required
+@account_service.read()
 def get_account():
     """Get Alpaca account information."""
     try:
@@ -366,6 +372,10 @@ def get_account():
         if err is not None:
             return err
         summary = client.get_account_summary()
+        symbol = str(request.args.get("symbol") or "").strip()
+        if symbol:
+            from app.services.live_trading.order_warmup import schedule_alpaca_warmup
+            schedule_alpaca_warmup(client, user_id=int(g.user_id), symbol=symbol)
         if summary.get("success") is False:
             return jsonify({"success": False, "error": "brokerAccounts.accountLoadFailed"}), 502
         if not _as_bool(request.args.get("include_counts"), True):
@@ -392,13 +402,14 @@ def get_account():
 
 @alpaca_blp.route('/positions', methods=['GET'])
 @login_required
+@account_service.read()
 def get_positions():
     """Get Alpaca open positions."""
     try:
         client, err = _require_connected_client()
         if err is not None:
             return err
-        return jsonify({"success": True, "data": client.get_positions(raise_on_error=True)})
+        return jsonify({"success": True, "data": enrich_broker_position_names(client.get_positions(raise_on_error=True), "alpaca")})
     except Exception as e:
         logger.error(f"Get positions failed: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -406,6 +417,7 @@ def get_positions():
 
 @alpaca_blp.route('/orders', methods=['GET'])
 @login_required
+@account_service.read()
 def get_orders():
     """Get Alpaca recent orders or only open orders."""
     try:
@@ -422,6 +434,7 @@ def get_orders():
 
 @alpaca_blp.route('/fills', methods=['GET'])
 @login_required
+@account_service.read()
 def get_fills():
     """Get authoritative Alpaca fill activities for the selected account."""
     try:
@@ -445,6 +458,8 @@ def get_fills():
 @alpaca_blp.route('/order', methods=['POST'])
 @login_required
 @trading_required
+@manual_order_idempotency
+@trade_service.command()
 def place_order():
     """
     Place an Alpaca order.
@@ -537,6 +552,7 @@ def place_order():
 @alpaca_blp.route('/order/<order_id>', methods=['DELETE'])
 @login_required
 @trading_required
+@trade_service.command()
 def cancel_order(order_id):
     """Cancel an Alpaca order by ID."""
     try:

@@ -221,7 +221,7 @@ def _demo_enabled(cfg: Dict[str, Any]) -> bool:
     return exchange_demo_mode_enabled(cfg)
 
 
-def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap") -> BaseRestClient:
+def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap", user_id: int | None = None) -> BaseRestClient:
     if not isinstance(exchange_config, dict):
         raise LiveTradingError("Invalid exchange_config")
     exchange_id = _get(exchange_config, "exchange_id", "exchangeId").lower()
@@ -354,20 +354,24 @@ def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap")
     if exchange_id == "ibkr":
         # Note: Market category validation should be done at the caller level
         # This factory only creates clients based on exchange_id
-        return create_ibkr_client(exchange_config)
+        return create_ibkr_client(exchange_config, user_id=user_id)
 
     # Alpaca: REST broker for US stocks + crypto (no local terminal needed).
     # Caller is responsible for validating market_category in (USStock, Crypto).
     if exchange_id == "alpaca":
-        return create_alpaca_client({**exchange_config, "paper": is_demo})
+        return create_alpaca_client({**exchange_config, "paper": is_demo}, user_id=user_id)
 
     if exchange_id == "forthright":
         from app.services.openapi_brokers import ForthrightClient, ForthrightConfig
+        from app.services.openapi_brokers.forthright_authorization import bind_authorization_observer
+        from app.services.live_trading.leg_context import credential_id_from_exchange_config
         if exchange_config.get("account_type") == "futures" or exchange_config.get("market_category") == "Futures":
             raise LiveTradingError("strategyV2.liveMarketUnsupported")
         config = {key: exchange_config[key] for key in ForthrightConfig.__dataclass_fields__ if key in exchange_config}
         config["environment"] = "sandbox" if is_demo else "live"
         client = ForthrightClient(ForthrightConfig(**config), strategy_units=True)
+        bind_authorization_observer(client, user_id=user_id,
+                                    credential_id=credential_id_from_exchange_config(exchange_config))
         client.connect()
         return client
 
@@ -380,9 +384,12 @@ def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap")
     raise LiveTradingError(f"Unsupported exchange_id: {exchange_id}")
 
 
-def create_ibkr_client(exchange_config: Dict[str, Any]):
+def create_ibkr_client(exchange_config: Dict[str, Any], *, user_id: int | None = None, shared_session: bool = True):
     """
     Create IBKR client for US stock trading.
+
+    user_id must come from persisted ownership in workers. HTTP requests use
+    the authenticated identity and reject a conflicting explicit user_id.
 
     exchange_config should contain:
     - ibkr_host: TWS/Gateway host (default: 127.0.0.1)
@@ -399,7 +406,7 @@ def create_ibkr_client(exchange_config: Dict[str, Any]):
 
     from app.utils.local_brokers import require_local_desktop_brokers_allowed
 
-    require_local_desktop_brokers_allowed()
+    owner_user_id = require_local_desktop_brokers_allowed(user_id)
 
     # Lazy import to avoid ImportError if ib_insync not installed
     if IBKRClient is None or IBKRConfig is None:
@@ -435,9 +442,12 @@ def create_ibkr_client(exchange_config: Dict[str, Any]):
         client_id=client_id,
         account=account,
         readonly=False,
+        owner_user_id=owner_user_id,
     )
 
-    client = IBKRClient(config)
+    from app.services.ibkr_trading.session import prepared_session
+    # The execution stream owns its own event loop and callback connection.
+    client = prepared_session(config, IBKRClient) if shared_session else IBKRClient(config)
 
     # Connect immediately (IBKR requires active connection)
     if not client.connect():
@@ -446,7 +456,7 @@ def create_ibkr_client(exchange_config: Dict[str, Any]):
     return client
 
 
-def create_alpaca_client(exchange_config: Dict[str, Any]):
+def create_alpaca_client(exchange_config: Dict[str, Any], *, user_id=None):
     """
     Create Alpaca client for US stock + crypto trading.
 
@@ -494,7 +504,8 @@ def create_alpaca_client(exchange_config: Dict[str, Any]):
         base_url=base_url,
     )
 
-    client = AlpacaClient(config)
+    from app.services.alpaca_trading.prepared import prepared_client
+    client = prepared_client(config, scope=user_id, client_class=AlpacaClient)
     if not client.connect():
         raise LiveTradingError(
             "Failed to connect to Alpaca (REST trading API). Check api_key/secret, "

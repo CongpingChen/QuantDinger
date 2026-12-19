@@ -1,6 +1,5 @@
-"""
-K线数据服务
-"""
+"""Market price and candlestick services."""
+import time
 from typing import Dict, List, Any, Optional
 
 from app.data_sources import DataSourceFactory
@@ -11,12 +10,15 @@ from app.config.data_sources import CryptoPublicConfig
 from app.data_providers.gate_public_market import get_gate_spot_klines
 from app.data_providers.bitget_reality_market import get_bitget_reality_klines
 from app.services.market.product_catalog import get_catalog_product
+from app.services.market_data_service import market_data
+from app.services.market_scheduler import market_scheduler
+from app.services.market.equity_quotes import EQUITIES, display_equity_prices
 
 logger = get_logger(__name__)
 
 
 class KlineService:
-    """K线数据服务"""
+    """Provide bars and real-time quotes across markets."""
     
     def __init__(self):
         self.cache = CacheManager()
@@ -33,25 +35,15 @@ class KlineService:
         market_type: Optional[str] = None,
         instrument_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        获取K线数据
-        
-        Args:
-            market: 市场类型 (Crypto, USStock, Forex, Futures)
-            symbol: 交易对/股票代码
-            timeframe: 时间周期
-            limit: 数据条数
-            before_time: 获取此时间之前的数据
-            exchange_id: 加密货币运行中策略 — 策略绑定的交易所
-            market_type: 加密货币运行中策略 — spot 或 swap
-            
-        Returns:
-            K线数据列表
+        """Fetch bars for a symbol and timeframe up to the optional before_time cutoff.
+
+        For a running crypto strategy, pass its exchange_id and its market_type
+        (spot or swap) so the bars match the execution venue.
         """
         normalized_market = DataSourceFactory.normalize_market(market or "")
         if normalized_market == "Futures":
             from app.services.market.dated_futures import dated_future_feed, is_dated_future
-            if is_dated_future(symbol):
+            if is_dated_future(symbol) and not market_data.prefix(normalized_market).startswith("fd:"):
                 try:
                     dated_future_feed(symbol, required=True, allow_default=True)
                 except ValueError as exc:
@@ -59,6 +51,7 @@ class KlineService:
         ex_key = (exchange_id or "").strip().lower()
         effective_ex_key = ex_key or str(CryptoPublicConfig.DEFAULT_EXCHANGE or "").strip().lower()
         mt_key = (market_type or "").strip().lower()
+        prefix = market_data.prefix(normalized_market, ex_key, mt_key)
         if not before_time:
             native_key = (instrument_id or "").strip()
             cache_key = f"kline:{normalized_market}:{ex_key}:{mt_key}:{native_key}:{symbol}:{timeframe}:{limit}"
@@ -66,15 +59,17 @@ class KlineService:
                 f"kline:latest:{normalized_market}:{ex_key}:{mt_key}:{native_key}:"
                 f"{symbol}:{timeframe}"
             )
+            cache_key = prefix + cache_key
+            latest_key = prefix + latest_key
+            ttl = self.cache_ttl.get(timeframe, 10)
             cached = self.cache.get(cache_key)
             if cached:
-                ttl = self.cache_ttl.get(timeframe, 300)
                 self.cache.set(latest_key, cached[-120:], ttl)
                 return cached
         
         klines = None
         catalog_product = None
-        if normalized_market == "Crypto" and ex_key and mt_key:
+        if not prefix and normalized_market == "Crypto" and ex_key and mt_key:
             try:
                 catalog_product = get_catalog_product(
                     market="Crypto",
@@ -96,7 +91,7 @@ class KlineService:
                     limit=limit,
                     before_time=before_time,
                 )
-        if normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
+        if not prefix and normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
             try:
                 product = catalog_product or get_catalog_product(
                     market="Crypto",
@@ -108,22 +103,24 @@ class KlineService:
             except Exception:
                 product = None
             if product and str(product.get("api_family") or "").strip().lower() == "reality":
-                klines = get_bitget_reality_klines(
-                    str(product.get("instrument_id") or instrument_id or symbol),
-                    timeframe,
-                    limit,
-                    before_time=before_time,
+                native = str(product.get("instrument_id") or instrument_id or symbol)
+                klines = market_scheduler.read(
+                    "Crypto", "kline", ("reality", native, timeframe, limit, before_time),
+                    lambda: get_bitget_reality_klines(native, timeframe, limit, before_time=before_time),
+                    venue="bitget", product="spot",
                 )
         if (
             not klines
-            and
-            normalized_market == "Crypto"
+            and not prefix and normalized_market == "Crypto"
             and effective_ex_key == "gate"
             and mt_key in {"", "spot"}
             and not before_time
         ):
             try:
-                klines = get_gate_spot_klines(symbol, timeframe, limit)
+                klines = market_scheduler.read(
+                    "Crypto", "kline", ("gate_spot", symbol, timeframe, limit),
+                    lambda: get_gate_spot_klines(symbol, timeframe, limit), venue="gate", product="spot",
+                )
             except Exception as exc:
                 logger.warning(
                     "Native Gate spot candles unavailable for %s %s; falling back to standard provider: %s",
@@ -144,19 +141,35 @@ class KlineService:
             )
         
         if klines and not before_time:
-            ttl = self.cache_ttl.get(timeframe, 300)
             self.cache.set(cache_key, klines, ttl)
             self.cache.set(latest_key, klines[-120:], ttl)
         
         return klines
     
     def get_latest_price(self, market: str, symbol: str) -> Optional[Dict[str, Any]]:
-        """获取最新价格（使用1分钟K线，已弃用，建议使用 get_realtime_price）"""
+        """Return the latest one-minute bar or None. Prefer get_realtime_price for quotes."""
         klines = self.get_kline(market, symbol, '1m', 1)
         if klines:
             return klines[-1]
         return None
     
+    @staticmethod
+    def price_from_ticker(ticker):
+        return {
+            'price': ticker.get('last', 0),
+            'change': ticker.get('change', 0),
+            'changePercent': (ticker.get('changePercent') if ticker.get('changePercent') is not None
+                              else ticker.get('percentage')),
+            'high': ticker.get('high', 0),
+            'low': ticker.get('low', 0),
+            'open': ticker.get('open', 0),
+            'previousClose': ticker.get('previousClose', 0),
+            'source': ticker.get('quote_source') or ticker.get('source') or 'ticker',
+            'timestamp': ticker.get('quote_time') if ticker.get('quote_time') is not None else ticker.get('timestamp'),
+            'received_at_ms': ticker.get('received_at_ms') or int(time.time() * 1000),
+            'stale': bool(ticker.get('stale')),
+        }
+
     def get_realtime_price(
         self,
         market: str,
@@ -166,35 +179,33 @@ class KlineService:
         market_type: Optional[str] = None,
         instrument_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        获取实时价格（优先使用 ticker API，降级使用分钟 K 线）
-        
-        Args:
-            market: 市场类型 (Crypto, USStock, Forex, Futures)
-            symbol: 交易对/股票代码
-            force_refresh: 是否强制刷新（跳过缓存）
-            
-        Returns:
-            实时价格数据: {
-                'price': 最新价格,
-                'change': 涨跌额,
-                'changePercent': 涨跌幅,
-                'high': 最高价,
-                'low': 最低价,
-                'open': 开盘价,
-                'previousClose': 昨收价,
-                'source': 数据来源 ('ticker' 或 'kline')
-            }
+        """Fetch a ticker quote with one-minute and daily bar fallbacks.
+
+        Set force_refresh to bypass the quote cache. The source field identifies
+        the provider or fallback interval. An unavailable quote has source 'unknown'.
         """
         ex_key = (exchange_id or "").strip().lower()
         mt_key = (market_type or "").strip().lower()
         native_key = (instrument_id or "").strip()
-        cache_key = f"realtime_price:{market}:{ex_key}:{mt_key}:{native_key}:{symbol}"
+        normalized_market = DataSourceFactory.normalize_market(market)
+        prefix = market_data.prefix(normalized_market, ex_key, mt_key)
+        if normalized_market == "Futures" and prefix.startswith("fd:"):
+            from app.services.market.dated_futures import expired_contract
+            if expired_contract(symbol):
+                return {"price": 0, "stale": True, "source": "expired"}
+        shared_equity = normalized_market in EQUITIES and not (ex_key or mt_key or native_key or force_refresh)
+        cache_key = prefix + f"realtime_price:{market}:{ex_key}:{mt_key}:{native_key}:{symbol}"
         
         if not force_refresh:
             cached = self.cache.get(cache_key)
-            if cached:
+            if cached and not shared_equity:
                 return cached
+            if shared_equity:
+                tick = display_equity_prices(normalized_market, [symbol]).get(symbol)
+                if tick:
+                    return tick
+                if cached:
+                    return cached
         
         result = {
             'price': 0,
@@ -208,7 +219,7 @@ class KlineService:
         }
         
         catalog_product = None
-        if DataSourceFactory.normalize_market(market or "") == "Crypto" and ex_key and mt_key:
+        if not prefix and DataSourceFactory.normalize_market(market or "") == "Crypto" and ex_key and mt_key:
             try:
                 catalog_product = get_catalog_product(
                     market="Crypto",
@@ -223,23 +234,14 @@ class KlineService:
 
         try:
             ticker = None
-            if api_family not in {"reality", "stock"}:
+            if not shared_equity and api_family not in {"reality", "stock"}:
                 ticker = DataSourceFactory.get_ticker(
                     market, symbol, exchange_id=exchange_id, market_type=market_type
                 )
             if ticker and ticker.get('last', 0) > 0:
-                result = {
-                    'price': ticker.get('last', 0),
-                    'change': ticker.get('change', 0),
-                    'changePercent': ticker.get('changePercent') or ticker.get('percentage', 0),
-                    'high': ticker.get('high', 0),
-                    'low': ticker.get('low', 0),
-                    'open': ticker.get('open', 0),
-                    'previousClose': ticker.get('previousClose', 0),
-                    'source': ticker.get('source') or 'ticker',
-                    'timestamp': ticker.get('timestamp'),
-                }
-                self.cache.set(cache_key, result, 30)
+                result = self.price_from_ticker(ticker)
+                if not result['stale']:
+                    self.cache.set(cache_key, result, 5)
                 return result
         except Exception as e:
             logger.debug(f"Ticker API failed for {market}:{symbol}, falling back to kline: {e}")
@@ -272,6 +274,7 @@ class KlineService:
                     'previousClose': prev_close,
                     'source': 'kline_1m',
                     'timestamp': latest.get('time'),
+                    'received_at_ms': int(time.time() * 1000),
                 }
                 self.cache.set(cache_key, result, 30)
                 return result
@@ -306,6 +309,7 @@ class KlineService:
                     'previousClose': prev_close,
                     'source': 'kline_1d',
                     'timestamp': latest.get('time'),
+                    'received_at_ms': int(time.time() * 1000),
                 }
                 self.cache.set(cache_key, result, 300)
                 return result

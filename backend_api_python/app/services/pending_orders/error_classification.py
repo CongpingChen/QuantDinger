@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 
 EXCHANGE_IDS = ("binance", "okx", "gate", "bybit", "bitget", "htx", "alpaca", "ibkr", "tiger", "webull", "forthright")
+
+
+def order_rejection_reason(response: Any) -> str:
+    """Read rejection details without copying account/order payloads into logs."""
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except (ValueError, TypeError):
+            return response or "exchange order rejected"
+    if isinstance(response, list):
+        response = response[0] if response else {}
+    if not isinstance(response, dict):
+        return "exchange order rejected"
+    for key in ("rejection_reason", "reject_reason", "rejectReason", "failed_reason", "reason", "sMsg", "msg", "message", "r"):
+        value = response.get(key)
+        if isinstance(value, str) and value.strip() and value.lower() not in {"none", "ec_noerror", "success"}:
+            return value
+    for key in ("order", "o", "data", "raw", "raw_json"):
+        if response.get(key):
+            detail = order_rejection_reason(response[key])
+            if detail != "exchange order rejected":
+                return detail
+    return "exchange order rejected"
 
 
 def _has_error_code(text: str, *codes: str) -> bool:
@@ -84,7 +108,8 @@ def is_exchange_price_band_error(error: Any) -> bool:
 
 def classify_exchange_order_error(error: Any) -> dict[str, Any]:
     raw = str(error or "").strip()
-    lower = raw.lower()
+    # Adapter diagnostics always include fields like minNotional, even on position conflicts.
+    lower = raw.partition(" | debug:")[0].lower()
     http_match = re.search(r"\bhttp\s+(\d{3})\b|\b(5\d{2})\s+(?:bad gateway|gateway timeout|service unavailable)\b", lower)
     http_status = int(next((value for value in (http_match.groups() if http_match else ()) if value), 0) or 0)
     exchange_id = _detect_exchange(raw)
@@ -109,6 +134,10 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
             "connection timed out", "connect timed out", "read timed out", "readtimeout",
             "timeout waiting for response", "connection aborted", "execution status unknown",
             "remote end closed connection", "temporarily unavailable",
+            "brokeraccounts.forthright.serviceunavailable",
+            "brokeraccounts.forthright.executionunknown", "network timeout",
+            "unrecognized response", "invalid response", "unexpected response",
+            "name resolution", "failed to resolve", "could not translate host name",
         ))
     ):
         return result("transport", retryable=True)
@@ -126,6 +155,8 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
             "api key has expired", "permission denied", "invalid signature", "error sign",
             "user authentication failed", "unmatched ip", "invalid ip", "ip whitelist",
             "ip not whitelisted", "not_login", "unauthorized",
+            "brokeraccounts.forthright.secondauthrequired",
+            "brokeraccounts.forthright.unlockrequired", "brokeraccounts.forthright.ipforbidden",
         ))
     ):
         return result("credentials")
@@ -147,11 +178,11 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
         _has_error_code(lower, "-1121", "10029", "25100", "200")
         or any(token in lower for token in (
             "invalid symbol", "bad_symbol", "contract_not_found", "trading pair does not exist",
-            "no security definition has been found", "symbol is invalid",
+            "no security definition has been found", "symbol is invalid", "invalid contract", "contract delisted",
         ))
     ):
         return result("invalid_symbol")
-    if is_exchange_price_band_error(raw):
+    if is_exchange_price_band_error(lower):
         return result("price_band", retryable=True)
     if (
         _has_error_code(lower, "-2018", "-2019", "110004", "110006", "110007", "110012", "110044", "110045", "110051", "110052", "110053", "51008", "25202", "25203", "40310000")
@@ -163,7 +194,7 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
     ):
         return result("insufficient_funds")
     if (
-        _has_error_code(lower, "-1111", "-4003", "-4004", "-4005", "110017", "110094", "25207", "25208", "110", "140", "434")
+        _has_error_code(lower, "-1111", "-4003", "-4004", "-4005", "-4164", "110017", "110094", "25207", "25208", "110", "140", "434")
         or re.search(r"belowboardlot|wholeboardlot|step size|minqty|min qty|minsize|min size|min_notional|minnotional|invalid (qty|quantity|size|amount)|bad precision|too many decimals|minimum price variation|order size.*(?:too small|below|minimum)", lower)
     ):
         return result("order_size")
@@ -176,7 +207,7 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
     ):
         return result("account_configuration")
     if (
-        _has_error_code(lower, "-2022", "-2024", "110005", "110008", "110010", "110034")
+        _has_error_code(lower, "-2022", "-2024", "-4061", "110005", "110008", "110010", "110034")
         or any(token in lower for token in (
             "reduceonly order is rejected", "reduce-only order", "position not sufficient",
             "position_empty", "position not found", "position does not exist",
@@ -196,7 +227,7 @@ def classify_exchange_order_error(error: Any) -> dict[str, Any]:
         _has_error_code(lower, "-1016", "10019", "110063", "110066", "25101", "25102", "25104")
         or any(token in lower for token in (
             "service is restarting", "settlement in progress", "temporarily closed for maintenance",
-            "contract delisted", "trading is currently not allowed", "market is closed",
+            "trading is currently not allowed", "market is closed",
         ))
     ):
         return result("market_unavailable", retryable=True)
@@ -240,15 +271,50 @@ def classify_strategy_exchange_log(message: Any) -> dict[str, Any] | None:
     return classified
 
 
+def _unwrap_broker_failure(error: Any) -> str:
+    raw = str(error or "").strip()
+    prefixes = tuple(f"{broker}_{kind}:" for broker in EXCHANGE_IDS for kind in ("exception", "order_failed"))
+    for prefix in (*prefixes, "create_client_failed:"):
+        if raw.startswith(prefix):
+            return raw[len(prefix):].strip()
+    return raw
+
+
+def is_forthright_authorization_rejection(error: Any) -> bool:
+    """Match only confirmed authorization failures, including stored wrappers."""
+    return _unwrap_broker_failure(error) in {
+        "brokerAccounts.forthright.secondAuthRequired",
+        "brokerAccounts.forthright.unlockRequired",
+    }
+
+
+def exit_retry_rejection_kind(error: Any) -> str:
+    """Recognize recoverable pre-submit failures separately from rejected dust."""
+    raw = str(error or "").strip()
+    # Client creation precedes order submission. Never infer safe resubmission
+    # from a transport failure that occurred while placing the order itself.
+    if raw.startswith("create_client_failed:") and classify_exchange_order_error(raw)["category"] == "transport":
+        return "client_unavailable"
+    raw = _unwrap_broker_failure(raw)
+    if raw == "positionOwnership.noStrategyInventory":
+        return "inventory"
+    if raw in {
+        "brokerAccounts.forthright.belowBoardLot",
+        "brokerAccounts.forthright.wholeBoardLot",
+    }:
+        return "board_lot"
+    return exit_size_rejection_kind(error)
+
+
 def exit_size_rejection_kind(error: Any) -> str:
     """Recognize explicit minimum-size rejections, not generic filter failures."""
     # The friendly suffix includes generic minimum-size advice even for a
     # position mismatch. Only classify the original rejection before it.
-    raw = str(error or "").split("; actual", 1)[0].strip()
+    raw = str(error or "").partition(" | debug:")[0].partition("; actual")[0].strip()
     lower = raw.lower()
     if classify_exchange_order_error(raw)["category"] not in {"order_size", "exchange_rejected"}:
         return ""
-    if re.search(r"min_?notional|notional.*(?:too small|below|less than|smaller than|at least|minimum)", lower):
+    if _has_error_code(lower, "-4164") or re.search(r"min_?notional|notional.*(?:too small|below|less than|smaller than|at least|minimum)", lower):
         return "notional"
     if re.search(
         r"(?:qty|quantity|size).*(?:too small|below (?:the )?min|less than (?:the )?min)"
@@ -264,4 +330,7 @@ __all__ = [
     "classify_strategy_exchange_log",
     "is_exchange_price_band_error",
     "exit_size_rejection_kind",
+    "exit_retry_rejection_kind",
+    "is_forthright_authorization_rejection",
+    "order_rejection_reason",
 ]

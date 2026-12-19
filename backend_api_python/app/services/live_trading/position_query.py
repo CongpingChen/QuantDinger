@@ -21,7 +21,9 @@ from app.services.live_trading.symbols import (
     to_gate_currency_pair,
     to_okx_swap_inst_id,
 )
+from app.utils.exchange_request_budget import ExchangeRateLimitError
 from app.utils.logger import get_logger
+from app.utils.request_priority import request_priority
 
 logger = get_logger(__name__)
 
@@ -131,6 +133,9 @@ def _read_position_snapshot(
     for attempt in range(1, attempts + 1):
         try:
             return fetch()
+        except ExchangeRateLimitError:
+            # The shared guard already waited or supplied a cooldown deadline.
+            raise
         except Exception as exc:
             if not _is_transient_position_snapshot_error(exc):
                 raise
@@ -181,6 +186,7 @@ from app.services.live_trading.position_row_parse import (
 )
 
 
+@request_priority()
 def query_exchange_position_size(
     *,
     client: Any,
@@ -521,6 +527,7 @@ def resolve_reduce_only_quantity(
     allow_exchange_fallback: bool = False,
     user_id: int = 0,
     credential_id: int = 0,
+    exchange_position_qty: Optional[float] = None,
 ) -> Tuple[float, Dict[str, Any]]:
     """
     Choose a safe close/reduce base quantity.
@@ -552,13 +559,21 @@ def resolve_reduce_only_quantity(
             amount = 0.0
             meta["blocked_by"] = "strategy_position_missing"
 
-    exch_size = query_exchange_position_size(
-        client=client,
-        symbol=symbol,
-        pos_side=pos_side,
-        market_type=market_type,
-        exchange_config=exchange_config,
-    )
+    # A caller may supply the fresh, same-order preflight read, never a cached
+    # account mirror. Zero is authoritative and must not trigger another read.
+    if exchange_position_qty is None:
+        exch_size = query_exchange_position_size(
+            client=client,
+            symbol=symbol,
+            pos_side=pos_side,
+            market_type=market_type,
+            exchange_config=exchange_config,
+        )
+    else:
+        exch_size = float(exchange_position_qty)
+        if not math.isfinite(exch_size) or exch_size < 0:
+            raise ValueError("Invalid preflight exchange position quantity")
+        meta["exchange_snapshot_source"] = "order_preflight"
     meta["exchange_size"] = exch_size
 
     if exch_size > 0:
