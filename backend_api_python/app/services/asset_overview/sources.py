@@ -1,5 +1,6 @@
 """Read-only data sources. No user-provided URLs, trading calls or stored secrets."""
 import math
+import os
 import time
 from app.services.market.entitlements import submit_market
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -10,6 +11,23 @@ from .book import CURRENCIES
 
 executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="asset_quotes")
 connections = ThreadPoolExecutor(max_workers=4, thread_name_prefix="asset_accounts")
+
+# IBKR permits one TCP session per clientId. Strategy execution, position sync
+# and broker-account snapshots already own client IDs 9/10/11 on the shared
+# gateway; portfolio reads need their own read-only session and must release it.
+_IBKR_PORTFOLIO_CLIENT_ID = 12
+_IBKR_READ_LOCK = Lock()
+
+
+def _ibkr_read_config(cfg):
+    if str((cfg or {}).get("exchange_id") or "").strip().lower() != "ibkr":
+        return cfg
+    try:
+        client_id = int(os.getenv("IBKR_PORTFOLIO_CLIENT_ID", str(_IBKR_PORTFOLIO_CLIENT_ID))
+                        or _IBKR_PORTFOLIO_CLIENT_ID)
+    except (TypeError, ValueError):
+        client_id = _IBKR_PORTFOLIO_CLIENT_ID
+    return {**cfg, "ibkr_client_id": client_id}
 
 
 class SourceUnavailable(Exception):
@@ -141,17 +159,28 @@ def connection_config(uid, account):
 
 def read_connection(uid, cid, cfg, venue, paper):
     from app.services.live_trading.factory import create_client, exchange_market_scope
-    from app.services.live_trading.account_snapshot import fetch_crypto_holdings
 
     if venue == "forthright":
         client = forthright_client(uid, cid, cfg, paper)
         rows, equity, currency, _ = stock_rows(client)
         return rows, equity, currency, paper
-    if venue in ("alpaca", "ibkr", "tiger", "webull"):
-        rows, equity, currency, identifier = stock_rows(create_client(cfg, market_type="spot", user_id=uid))
-        if venue == "ibkr":
-            paper |= identifier.upper().startswith("DU")
+    if venue == "ibkr":
+        with _IBKR_READ_LOCK:
+            client = create_client(_ibkr_read_config(cfg), market_type="spot", user_id=uid)
+            try:
+                rows, equity, currency, identifier = stock_rows(client)
+            finally:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+        paper |= str(identifier or "").upper().startswith("DU")
         return rows, equity, currency, paper
+    if venue in ("alpaca", "tiger", "webull"):
+        rows, equity, currency, identifier = stock_rows(create_client(cfg, market_type="spot", user_id=uid))
+        return rows, equity, currency, paper
+
+    from app.services.live_trading.account_snapshot import fetch_crypto_holdings
 
     snap = fetch_crypto_holdings(cfg, venue, exchange_market_scope(cfg), uid)
     if snap.get("error") or (snap.get("partial") and not (snap.get("spot_positions") or snap.get("swap_positions"))):
